@@ -3,7 +3,8 @@ use std::time::Duration;
 use iced_renderer::Renderer;
 use iced_runtime::core::{Alignment, Color, Element, Font, Length};
 use iced_widget::{Button, Column, Container, Row, Slider, Text, Theme};
-use media_model::{MediaState, PlaybackStatus};
+use media_model::{MediaState, PlaybackStatus, Track};
+use media_protocol::StateSnapshot;
 
 // Size the square artwork placeholder and controls for the local desktop preview.
 const ARTWORK_WIDTH: f32 = 320.0;
@@ -20,6 +21,38 @@ pub struct App {
 impl App {
     pub fn new(state: MediaState) -> Self {
         Self { state }
+    }
+
+    pub fn from_snapshot(snapshot: StateSnapshot) -> Self {
+        let (current_track, playback_status, position) = match snapshot.player {
+            Some(player) => {
+                let status = match player.status.as_str() {
+                    "Playing" => PlaybackStatus::Playing,
+                    "Paused" => PlaybackStatus::Paused,
+                    _ => PlaybackStatus::Stopped,
+                };
+                let track = Track {
+                    title: player.title,
+                    artist: player.artist,
+                    album: player.album,
+                    duration: duration_from_microseconds(player.duration_us),
+                    can_seek: player.can_seek,
+                    can_previous: player.can_previous,
+                    can_next: player.can_next,
+                };
+                let position = duration_from_microseconds(player.position_us).unwrap_or_default();
+                (Some(track), status, position)
+            }
+            None => (None, PlaybackStatus::Stopped, Duration::ZERO),
+        };
+
+        Self::new(MediaState {
+            current_track,
+            playback_status,
+            position,
+            volume_percent: snapshot.volume,
+            muted: snapshot.muted,
+        })
     }
 
     pub fn view(&self) -> Element<'_, (), Theme, Renderer> {
@@ -280,6 +313,12 @@ fn progress_value(position: Duration, duration: Option<Duration>) -> u32 {
     };
     ((position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) * f64::from(PROGRESS_STEPS))
         .round() as u32
+}
+
+fn duration_from_microseconds(value: Option<i64>) -> Option<Duration> {
+    value
+        .and_then(|microseconds| u64::try_from(microseconds).ok())
+        .map(Duration::from_micros)
 }
 
 fn format_time(time: Duration) -> String {

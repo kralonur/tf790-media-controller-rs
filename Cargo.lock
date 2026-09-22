@@ -339,6 +339,7 @@ dependencies = [
  "iced_runtime",
  "iced_widget",
  "media-model",
+ "media-protocol",
 ]
 
 [[package]]

@@ -1,15 +1,15 @@
 mod app;
 mod preview;
 
-use std::{error::Error, time::Duration};
+use std::error::Error;
 
-use media_model::{MediaState, PlaybackStatus, Track};
+use media_protocol::{PlayerSnapshot, StateSnapshot};
 
 const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm>";
 
-// Local fixture values make the now-playing layout visible without a host connection.
-const DEMO_POSITION: Duration = Duration::from_secs(42);
-const DEMO_DURATION: Duration = Duration::from_secs(210);
+// Use a local sample to exercise the now-playing layout before a server is connected.
+const DEMO_POSITION_US: i64 = 42_000_000;
+const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -21,25 +21,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     let Some(mode) = args.next().and_then(|mode| mode.into_string().ok()) else {
         return Err(USAGE.into());
     };
-    let state = match mode.as_str() {
-        "empty" => MediaState {
-            volume_percent: DEMO_VOLUME_PERCENT,
-            ..MediaState::default()
+    let snapshot = match mode.as_str() {
+        "empty" => StateSnapshot {
+            player: None,
+            players: Vec::new(),
+            volume: DEMO_VOLUME_PERCENT,
+            muted: false,
+            position_sync: false,
         },
-        "playing" => MediaState {
-            current_track: Some(Track {
+        "playing" => StateSnapshot {
+            player: Some(PlayerSnapshot {
+                id: "example.player".to_owned(),
+                status: "Playing".to_owned(),
                 title: "Sample track".to_owned(),
                 artist: "Sample artist".to_owned(),
                 album: Some("Sample album".to_owned()),
-                duration: Some(DEMO_DURATION),
+                art_url: None,
+                track_id: Some("example.track".to_owned()),
+                duration_us: Some(DEMO_DURATION_US),
+                position_us: Some(DEMO_POSITION_US),
                 can_seek: true,
-                can_previous: true,
                 can_next: true,
+                can_previous: true,
             }),
-            playback_status: PlaybackStatus::Playing,
-            position: DEMO_POSITION,
-            volume_percent: DEMO_VOLUME_PERCENT,
+            players: vec!["example.player".to_owned()],
+            volume: DEMO_VOLUME_PERCENT,
             muted: false,
+            position_sync: false,
         },
         _ => return Err(USAGE.into()),
     };
@@ -51,5 +59,5 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     }
 
-    preview::write_ppm(&app::App::new(state), output)
+    preview::write_ppm(&app::App::from_snapshot(snapshot), output)
 }
