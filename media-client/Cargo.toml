@@ -1,0 +1,13 @@
+[package]
+name = "media-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+media-protocol = { path = "../media-protocol" }
+quinn = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }

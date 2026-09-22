@@ -1,0 +1,157 @@
+use std::{
+    error::Error,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
+
+use media_protocol::{AuthRequest, ClientCommand, ServerMessage};
+use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
+use rustls::{
+    CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+
+pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
+
+// The media server negotiates this application protocol over TLS.
+const ALPN_PROTOCOL: &[u8] = b"tf790-media/2";
+// Port zero asks the operating system to allocate an ephemeral local UDP port.
+const CLIENT_BIND_PORT: u16 = 0;
+
+pub struct ConnectionConfig {
+    pub remote_addr: SocketAddr,
+    pub server_name: String,
+    pub token: String,
+    pub certificate_sha256: [u8; 32],
+    pub artwork_width: u32,
+    pub artwork_height: u32,
+}
+
+pub struct MediaClient {
+    receive: Lines<BufReader<RecvStream>>,
+    send: SendStream,
+    _connection: Connection,
+    _endpoint: Endpoint,
+}
+
+impl MediaClient {
+    pub async fn connect(config: ConnectionConfig) -> ClientResult<Self> {
+        let tls_config = pinned_client_config(config.certificate_sha256)?;
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), CLIENT_BIND_PORT);
+        let mut endpoint = Endpoint::client(local_addr)?;
+        endpoint.set_default_client_config(tls_config);
+
+        let connection = endpoint
+            .connect(config.remote_addr, &config.server_name)?
+            .await?;
+        let (mut send, receive) = connection.open_bi().await?;
+        let auth = AuthRequest::new(config.token, config.artwork_width, config.artwork_height);
+        write_json_line(&mut send, &auth).await?;
+
+        Ok(Self {
+            receive: BufReader::new(receive).lines(),
+            send,
+            _connection: connection,
+            _endpoint: endpoint,
+        })
+    }
+
+    pub async fn send_command(&mut self, command: &ClientCommand) -> ClientResult<()> {
+        write_json_line(&mut self.send, command).await
+    }
+
+    pub async fn receive_message(&mut self) -> ClientResult<Option<ServerMessage>> {
+        match self.receive.next_line().await? {
+            Some(line) => Ok(Some(serde_json::from_str(&line)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+async fn write_json_line<T: Serialize>(stream: &mut SendStream, value: &T) -> ClientResult<()> {
+    let mut frame = serde_json::to_vec(value)?;
+    frame.push(b'\n');
+    stream.write_all(&frame).await?;
+    Ok(())
+}
+
+fn pinned_client_config(fingerprint: [u8; 32]) -> ClientResult<ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertVerifier {
+        fingerprint,
+        provider: Arc::clone(&provider),
+    });
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+
+    let crypto_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?;
+    Ok(ClientConfig::new(Arc::new(crypto_config)))
+}
+
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    fingerprint: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        if actual.as_ref() == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
