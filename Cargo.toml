@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["media-model", "iced-app"]
+members = ["media-model", "media-protocol", "iced-app"]
 
 [workspace.dependencies]
 iced_renderer = "0.14.0"
 iced_runtime = "0.14.0"
 iced_widget = "0.14.2"
+serde = "1"
