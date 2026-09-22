@@ -1,60 +1,292 @@
+use std::time::Duration;
+
 use iced_renderer::Renderer;
 use iced_runtime::core::{Alignment, Color, Element, Font, Length};
-use iced_widget::{Column, Container, Text, Theme};
-use media_model::MediaState;
+use iced_widget::{Button, Column, Container, Row, Slider, Text, Theme};
+use media_model::{MediaState, PlaybackStatus};
 
-#[derive(Default)]
+// Size the square artwork placeholder and controls for the local desktop preview.
+const ARTWORK_WIDTH: f32 = 320.0;
+const ARTWORK_HEIGHT: f32 = 320.0;
+const PRIMARY_BUTTON_SIZE: f32 = 88.0;
+const SECONDARY_BUTTON_SIZE: f32 = 72.0;
+// The seek slider uses one step per percentage point.
+const PROGRESS_STEPS: u32 = 100;
+
 pub struct App {
     state: MediaState,
 }
 
 impl App {
-    pub fn view(&self) -> Element<'_, (), Theme, Renderer> {
-        let (status, title, artist) = match self.state.current_track.as_ref() {
-            Some(track) => ("NOW PLAYING", track.title.as_str(), track.artist.as_str()),
-            None => (
-                "WAITING FOR MEDIA",
-                "Nothing playing",
-                "Open a player on your PC",
-            ),
-        };
+    pub fn new(state: MediaState) -> Self {
+        Self { state }
+    }
 
-        let content = Column::new()
-            .spacing(16)
-            .align_x(Alignment::Center)
+    pub fn view(&self) -> Element<'_, (), Theme, Renderer> {
+        let track = self.state.current_track.as_ref();
+        let status = if track.is_none() {
+            "WAITING FOR MEDIA"
+        } else {
+            match self.state.playback_status {
+                PlaybackStatus::Playing => "PLAYING",
+                PlaybackStatus::Paused => "PAUSED",
+                PlaybackStatus::Stopped => "STOPPED",
+            }
+        };
+        let title = track
+            .map(|track| track.title.clone())
+            .unwrap_or_else(|| "Nothing playing".to_owned());
+        let artist = track
+            .map(|track| track.artist.clone())
+            .unwrap_or_else(|| "Open a player on your PC".to_owned());
+        let album = track.and_then(|track| track.album.as_deref());
+        let duration = track.and_then(|track| track.duration);
+        let position = duration
+            .map(|duration| self.state.position.min(duration))
+            .unwrap_or(self.state.position);
+        let seek_enabled = track.is_some_and(|track| track.can_seek)
+            && duration.is_some_and(|duration| !duration.is_zero());
+        let progress_value = progress_value(position, duration);
+        let volume = self.state.volume_percent.min(100);
+
+        let header = Row::new()
+            .spacing(20)
+            .align_y(Alignment::Center)
+            .push(label("TF / MEDIA", 28, color(164, 230, 199)))
+            .push(secondary("DESKTOP REMOTE", 18))
+            .push(Container::new("").width(Length::Fill))
+            .push(secondary("LOCAL PREVIEW", 18));
+
+        let artwork = card(
+            Column::new()
+                .spacing(16)
+                .align_x(Alignment::Center)
+                .push(secondary("NO ARTWORK", 20))
+                .push(
+                    Container::new(label("TF", 108, color(164, 230, 199)))
+                        .center_x(Length::Fill)
+                        .height(Length::Fixed(180.0)),
+                )
+                .push(secondary("MEDIA / REMOTE", 21)),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(25)
+        .width(Length::Fixed(ARTWORK_WIDTH))
+        .height(Length::Fixed(ARTWORK_HEIGHT));
+
+        let progress = Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(secondary(format_time(position), 18))
             .push(
-                Text::new("TF / MEDIA")
-                    .font(Font::with_name("Fira Sans"))
-                    .size(28)
-                    .color(Color::from_rgb8(164, 230, 199)),
+                Slider::new(0..=PROGRESS_STEPS, progress_value, |_| ())
+                    .style(move |_, _| slider_appearance(seek_enabled))
+                    .width(Length::Fill)
+                    .height(32),
             )
-            .push(
-                Text::new(status)
-                    .font(Font::with_name("Fira Sans"))
-                    .size(22)
-                    .color(Color::from_rgb8(164, 230, 199)),
-            )
+            .push(secondary(
+                duration
+                    .map(format_time)
+                    .unwrap_or_else(|| "--:--".to_owned()),
+                18,
+            ));
+
+        let controls = Row::new()
+            .spacing(22)
+            .align_y(Alignment::Center)
+            .push(control_button(
+                "PREVIOUS",
+                false,
+                track.is_some_and(|track| track.can_previous),
+            ))
+            .push(control_button(
+                match self.state.playback_status {
+                    PlaybackStatus::Playing => "PAUSE",
+                    PlaybackStatus::Paused | PlaybackStatus::Stopped => "PLAY",
+                },
+                true,
+                track.is_some(),
+            ))
+            .push(control_button(
+                "NEXT",
+                false,
+                track.is_some_and(|track| track.can_next),
+            ));
+
+        let mut details = Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .height(Length::Fixed(ARTWORK_HEIGHT))
+            .push(label(status, 18, color(164, 230, 199)))
             .push(
                 Text::new(title)
                     .font(Font::with_name("Fira Sans"))
-                    .size(54)
+                    .size(48)
                     .color(Color::WHITE),
             )
-            .push(
-                Text::new(artist)
-                    .font(Font::with_name("Fira Sans"))
-                    .size(30)
-                    .color(Color::from_rgb8(158, 173, 185)),
-            );
+            .push(secondary(artist, 29));
+        if let Some(album) = album {
+            details = details.push(secondary(album, 22));
+        }
+        details = details
+            .push(Container::new("").height(Length::Fill))
+            .push(Container::new(controls).center_x(Length::Fill))
+            .push(Container::new("").height(Length::Fixed(14.0)))
+            .push(progress);
 
-        Container::new(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(|_| {
-                iced_widget::container::Style::default().background(Color::from_rgb8(12, 20, 29))
-            })
-            .into()
+        let main = Row::new()
+            .spacing(40)
+            .align_y(Alignment::Start)
+            .push(artwork)
+            .push(details);
+
+        let volume_panel = card(
+            Row::new()
+                .spacing(18)
+                .align_y(Alignment::Center)
+                .push(secondary("PC VOLUME", 18))
+                .push(label(format!("{volume}%"), 28, color(164, 230, 199)))
+                .push(
+                    Slider::new(0..=100, volume, |_| ())
+                        .style(|_, _| slider_appearance(true))
+                        .width(Length::Fill)
+                        .height(40),
+                )
+                .push(control_button(
+                    if self.state.muted { "UNMUTE" } else { "MUTE" },
+                    false,
+                    true,
+                ))
+                .push(control_button("SETTINGS", false, true)),
+        )
+        .padding([10, 24])
+        .width(Length::Fill)
+        .height(Length::Fixed(84.0));
+
+        Container::new(
+            Column::new()
+                .spacing(22)
+                .push(header)
+                .push(main)
+                .push(volume_panel),
+        )
+        .padding(32)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| iced_widget::container::Style::default().background(color(12, 20, 29)))
+        .into()
     }
+}
+
+fn label(text: impl Into<String>, size: u32, text_color: Color) -> Text<'static, Theme, Renderer> {
+    Text::new(text.into())
+        .font(Font::with_name("Fira Sans"))
+        .size(size)
+        .color(text_color)
+}
+
+fn secondary(text: impl Into<String>, size: u32) -> Text<'static, Theme, Renderer> {
+    label(text, size, color(158, 173, 185))
+}
+
+fn card<'a>(
+    content: impl Into<Element<'a, (), Theme, Renderer>>,
+) -> Container<'a, (), Theme, Renderer> {
+    Container::new(content).style(|_| {
+        iced_widget::container::Style::default()
+            .background(color(27, 42, 57))
+            .border(
+                iced_runtime::core::border::rounded(22)
+                    .color(color(53, 73, 96))
+                    .width(1),
+            )
+    })
+}
+
+fn control_button(
+    text: &'static str,
+    primary: bool,
+    enabled: bool,
+) -> Button<'static, (), Theme, Renderer> {
+    let size = if primary {
+        PRIMARY_BUTTON_SIZE
+    } else {
+        SECONDARY_BUTTON_SIZE
+    };
+    let button = Button::new(
+        Container::new(label(text, 16, Color::WHITE))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .padding(0)
+    .style(move |_, status| {
+        use iced_widget::button;
+        let pressed = matches!(status, button::Status::Pressed);
+        let fill = if !enabled {
+            color(38, 48, 56)
+        } else if primary {
+            color(if pressed { 136 } else { 164 }, 230, 199)
+        } else {
+            color(if pressed { 48 } else { 29 }, 47, 71)
+        };
+        button::Style {
+            background: Some(fill.into()),
+            text_color: if enabled {
+                Color::WHITE
+            } else {
+                color(122, 134, 141)
+            },
+            border: iced_runtime::core::border::rounded(size / 2.0)
+                .color(if primary {
+                    color(164, 230, 199)
+                } else {
+                    color(82, 107, 132)
+                })
+                .width(1),
+            ..button::Style::default()
+        }
+    });
+
+    if enabled { button.on_press(()) } else { button }
+}
+
+fn slider_appearance(enabled: bool) -> iced_widget::slider::Style {
+    let accent = if enabled {
+        color(164, 230, 199)
+    } else {
+        color(84, 99, 107)
+    };
+    iced_widget::slider::Style {
+        rail: iced_widget::slider::Rail {
+            backgrounds: (accent.into(), color(57, 71, 79).into()),
+            width: 7.0,
+            border: iced_runtime::core::border::rounded(4),
+        },
+        handle: iced_widget::slider::Handle {
+            shape: iced_widget::slider::HandleShape::Circle { radius: 13.0 },
+            background: accent.into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+fn progress_value(position: Duration, duration: Option<Duration>) -> u32 {
+    let Some(duration) = duration.filter(|duration| !duration.is_zero()) else {
+        return 0;
+    };
+    ((position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) * f64::from(PROGRESS_STEPS))
+        .round() as u32
+}
+
+fn format_time(time: Duration) -> String {
+    let seconds = time.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn color(r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgb8(r, g, b)
 }
