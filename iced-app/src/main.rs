@@ -5,11 +5,13 @@ use std::{
     io::{Error as IoError, ErrorKind},
 };
 
-use iced_fbdev_experiment::app::{ARTWORK_SIZE, App};
+use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message};
 use media_client::{ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --connect <output.ppm> | --watch <output.ppm>";
+const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
 const DEMO_POSITION_US: i64 = 42_000_000;
@@ -109,27 +111,73 @@ async fn render_connection(
 ) -> ClientResult<()> {
     let mut client = MediaClient::connect(config).await?;
     let output = std::path::PathBuf::from(output);
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    let mut input_open = watch_updates;
+    let mut current_app = None;
     let mut rendered_state = false;
 
     loop {
-        match client.receive_message().await? {
-            Some(ServerMessage::State(snapshot)) => {
-                preview::write_ppm(&App::from_snapshot(*snapshot), &output)
-                    .map_err(|error| IoError::other(error.to_string()))?;
-                rendered_state = true;
-                if !watch_updates {
-                    return Ok(());
+        tokio::select! {
+            incoming = client.receive_message() => match incoming? {
+                Some(ServerMessage::State(snapshot)) => {
+                    let app = App::from_snapshot(*snapshot);
+                    preview::write_ppm(&app, &output)
+                        .map_err(|error| IoError::other(error.to_string()))?;
+                    current_app = Some(app);
+                    rendered_state = true;
+                    if !watch_updates {
+                        return Ok(());
+                    }
                 }
-            }
-            Some(ServerMessage::Error { message }) => return Err(IoError::other(message).into()),
-            None if rendered_state => return Ok(()),
-            None => {
-                return Err(IoError::new(
-                    ErrorKind::UnexpectedEof,
-                    "connection closed before receiving state",
-                )
-                .into());
+                Some(ServerMessage::Error { message }) => return Err(IoError::other(message).into()),
+                None if rendered_state => return Ok(()),
+                None => {
+                    return Err(IoError::new(
+                        ErrorKind::UnexpectedEof,
+                        "connection closed before receiving state",
+                    )
+                    .into());
+                }
+            },
+            line = input.next_line(), if input_open => match line? {
+                Some(line) if line.trim().is_empty() => {}
+                Some(line) => {
+                    let message = parse_control_command(&line)?;
+                    let command = current_app
+                        .as_ref()
+                        .and_then(|app: &App| app.command_for(message))
+                        .ok_or_else(|| IoError::other("command is unavailable in the current state"))?;
+                    client.send_command(&command).await?;
+                }
+                None => input_open = false,
             }
         }
     }
+}
+
+fn parse_control_command(line: &str) -> Result<Message, IoError> {
+    let mut parts = line.split_whitespace();
+    let action = parts.next();
+    let argument = parts.next();
+    let extra_argument = parts.next();
+
+    match (action, argument, extra_argument) {
+        (Some("toggle"), None, None) => Ok(Message::PlayPause),
+        (Some("previous"), None, None) => Ok(Message::Previous),
+        (Some("next"), None, None) => Ok(Message::Next),
+        (Some("mute"), None, None) => Ok(Message::ToggleMute),
+        (Some("volume"), Some(value), None) => parse_percent(value).map(Message::VolumeChanged),
+        (Some("seek"), Some(value), None) => parse_percent(value).map(Message::SeekChanged),
+        _ => Err(IoError::new(ErrorKind::InvalidInput, CONTROL_HELP)),
+    }
+}
+
+fn parse_percent(value: &str) -> Result<u32, IoError> {
+    let percent = value
+        .parse::<u32>()
+        .map_err(|_| IoError::new(ErrorKind::InvalidInput, CONTROL_HELP))?;
+    if percent > 100 {
+        return Err(IoError::new(ErrorKind::InvalidInput, CONTROL_HELP));
+    }
+    Ok(percent)
 }
