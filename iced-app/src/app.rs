@@ -6,9 +6,10 @@ use iced_widget::{Button, Column, Container, Row, Slider, Text, Theme};
 use media_model::{MediaState, PlaybackStatus, Track};
 use media_protocol::StateSnapshot;
 
-// Size the square artwork placeholder and controls for the local desktop preview.
-const ARTWORK_WIDTH: f32 = 320.0;
-const ARTWORK_HEIGHT: f32 = 320.0;
+// Use a square thumbnail that fits the artwork panel in the desktop preview.
+pub const ARTWORK_SIZE: u32 = 320;
+const ARTWORK_WIDTH: f32 = ARTWORK_SIZE as f32;
+const ARTWORK_HEIGHT: f32 = ARTWORK_SIZE as f32;
 const PRIMARY_BUTTON_SIZE: f32 = 88.0;
 const SECONDARY_BUTTON_SIZE: f32 = 72.0;
 // The seek slider uses one step per percentage point.

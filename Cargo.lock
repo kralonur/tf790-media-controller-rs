@@ -497,8 +497,10 @@ dependencies = [
  "iced_renderer",
  "iced_runtime",
  "iced_widget",
+ "media-client",
  "media-model",
  "media-protocol",
+ "tokio",
 ]
 
 [[package]]

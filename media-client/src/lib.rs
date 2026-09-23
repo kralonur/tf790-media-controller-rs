@@ -1,6 +1,8 @@
 use std::{
+    env::VarError,
     error::Error,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    io::{Error as IoError, ErrorKind},
+    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
 };
 
@@ -21,6 +23,9 @@ pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 const ALPN_PROTOCOL: &[u8] = b"tf790-media/2";
 // Port zero asks the operating system to allocate an ephemeral local UDP port.
 const CLIENT_BIND_PORT: u16 = 0;
+const HOST_ENV: &str = "MEDIA_HOST";
+const TOKEN_ENV: &str = "MEDIA_TOKEN";
+const CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
 
 pub struct ConnectionConfig {
     pub remote_addr: SocketAddr,
@@ -29,6 +34,30 @@ pub struct ConnectionConfig {
     pub certificate_sha256: [u8; 32],
     pub artwork_width: u32,
     pub artwork_height: u32,
+}
+
+impl ConnectionConfig {
+    pub fn from_env(artwork_width: u32, artwork_height: u32) -> ClientResult<Self> {
+        let host = required_env(HOST_ENV)?;
+        let token = required_env(TOKEN_ENV)?;
+        if token.is_empty() {
+            return Err(
+                IoError::new(ErrorKind::InvalidInput, format!("{TOKEN_ENV} is empty")).into(),
+            );
+        }
+        let fingerprint = required_env(CERTIFICATE_SHA256_ENV)?;
+        let (remote_addr, server_name) = parse_host(&host)?;
+        let certificate_sha256 = parse_fingerprint(&fingerprint)?;
+
+        Ok(Self {
+            remote_addr,
+            server_name,
+            token,
+            certificate_sha256,
+            artwork_width,
+            artwork_height,
+        })
+    }
 }
 
 pub struct MediaClient {
@@ -70,6 +99,77 @@ impl MediaClient {
             None => Ok(None),
         }
     }
+}
+
+fn required_env(name: &str) -> ClientResult<String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(value),
+        Err(VarError::NotPresent) => {
+            Err(IoError::new(ErrorKind::NotFound, format!("{name} is not set")).into())
+        }
+        Err(VarError::NotUnicode(_)) => Err(IoError::new(
+            ErrorKind::InvalidData,
+            format!("{name} must be valid UTF-8"),
+        )
+        .into()),
+    }
+}
+
+fn parse_host(value: &str) -> ClientResult<(SocketAddr, String)> {
+    let authority = value.strip_prefix("quic://").ok_or_else(|| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{HOST_ENV} must use the quic://HOST:PORT form"),
+        )
+    })?;
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{HOST_ENV} must use the quic://HOST:PORT form"),
+        )
+        .into());
+    }
+
+    let (host, _) = authority.rsplit_once(':').ok_or_else(|| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{HOST_ENV} must include a port"),
+        )
+    })?;
+    let server_name = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if server_name.is_empty() {
+        return Err(IoError::new(ErrorKind::InvalidInput, "host name is empty").into());
+    }
+
+    let remote_addr = authority
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| IoError::new(ErrorKind::NotFound, "host did not resolve"))?;
+    Ok((remote_addr, server_name.to_owned()))
+}
+
+fn parse_fingerprint(value: &str) -> ClientResult<[u8; 32]> {
+    if value.len() != 64 {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{CERTIFICATE_SHA256_ENV} must contain 64 hexadecimal characters"),
+        )
+        .into());
+    }
+
+    let mut fingerprint = [0; 32];
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(pair)?;
+        fingerprint[index] = u8::from_str_radix(pair, 16)?;
+    }
+    Ok(fingerprint)
 }
 
 async fn write_json_line<T: Serialize>(stream: &mut SendStream, value: &T) -> ClientResult<()> {
