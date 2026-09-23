@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use media_protocol::{AuthRequest, ClientCommand, ServerMessage};
+use media_protocol::{ArtworkHeader, AuthRequest, ClientCommand, ServerMessage};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use rustls::{
     CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -15,7 +15,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
 
 pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 
@@ -60,10 +60,20 @@ impl ConnectionConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtworkFrame {
+    pub key: String,
+    pub bytes: Vec<u8>,
+}
+
+pub struct ArtworkReceiver {
+    connection: Connection,
+}
+
 pub struct MediaClient {
     receive: Lines<BufReader<RecvStream>>,
     send: SendStream,
-    _connection: Connection,
+    connection: Connection,
     _endpoint: Endpoint,
 }
 
@@ -84,7 +94,7 @@ impl MediaClient {
         Ok(Self {
             receive: BufReader::new(receive).lines(),
             send,
-            _connection: connection,
+            connection,
             _endpoint: endpoint,
         })
     }
@@ -98,6 +108,39 @@ impl MediaClient {
             Some(line) => Ok(Some(serde_json::from_str(&line)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn artwork_receiver(&self) -> ArtworkReceiver {
+        ArtworkReceiver {
+            connection: self.connection.clone(),
+        }
+    }
+}
+
+impl ArtworkReceiver {
+    pub async fn receive_next(&mut self) -> ClientResult<ArtworkFrame> {
+        let stream = self.connection.accept_uni().await?;
+        let mut reader = BufReader::new(stream);
+        let mut header_line = String::new();
+        if reader.read_line(&mut header_line).await? == 0 {
+            return Err(
+                IoError::new(ErrorKind::UnexpectedEof, "artwork stream has no header").into(),
+            );
+        }
+
+        let ArtworkHeader::Artwork { key, length } = serde_json::from_str(&header_line)?;
+        let length = usize::try_from(length).map_err(|_| {
+            IoError::new(
+                ErrorKind::InvalidData,
+                "artwork length exceeds platform limits",
+            )
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length)?;
+        bytes.resize(length, 0);
+        reader.read_exact(&mut bytes).await?;
+
+        Ok(ArtworkFrame { key, bytes })
     }
 }
 
