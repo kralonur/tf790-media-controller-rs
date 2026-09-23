@@ -9,8 +9,7 @@ use std::{
 use media_client::{ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
 
-const USAGE: &str =
-    "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --connect <output.ppm>";
+const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --connect <output.ppm> | --watch <output.ppm>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
 const DEMO_POSITION_US: i64 = 42_000_000;
@@ -74,33 +73,64 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            render_connected_state(output)
+            render_connected_state(output, false)
+        }
+        Some("--watch") => {
+            let Some(output) = args.next() else {
+                return Err(USAGE.into());
+            };
+            if args.next().is_some() {
+                return Err(USAGE.into());
+            }
+            render_connected_state(output, true)
         }
         _ => Err(USAGE.into()),
     }
 }
 
-fn render_connected_state(output: std::ffi::OsString) -> Result<(), Box<dyn Error>> {
+fn render_connected_state(
+    output: std::ffi::OsString,
+    watch_updates: bool,
+) -> Result<(), Box<dyn Error>> {
     let config =
         ConnectionConfig::from_env(app::ARTWORK_SIZE, app::ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let snapshot = runtime
-        .block_on(receive_first_state(config))
+    runtime
+        .block_on(render_connection(config, output, watch_updates))
         .map_err(IoError::other)?;
-    preview::write_ppm(&app::App::from_snapshot(snapshot), output)
+    Ok(())
 }
 
-async fn receive_first_state(config: ConnectionConfig) -> ClientResult<StateSnapshot> {
+async fn render_connection(
+    config: ConnectionConfig,
+    output: std::ffi::OsString,
+    watch_updates: bool,
+) -> ClientResult<()> {
     let mut client = MediaClient::connect(config).await?;
-    match client.receive_message().await? {
-        Some(ServerMessage::State(snapshot)) => Ok(*snapshot),
-        Some(ServerMessage::Error { message }) => Err(IoError::other(message).into()),
-        None => Err(IoError::new(
-            ErrorKind::UnexpectedEof,
-            "connection closed before receiving state",
-        )
-        .into()),
+    let output = std::path::PathBuf::from(output);
+    let mut rendered_state = false;
+
+    loop {
+        match client.receive_message().await? {
+            Some(ServerMessage::State(snapshot)) => {
+                preview::write_ppm(&app::App::from_snapshot(*snapshot), &output)
+                    .map_err(|error| IoError::other(error.to_string()))?;
+                rendered_state = true;
+                if !watch_updates {
+                    return Ok(());
+                }
+            }
+            Some(ServerMessage::Error { message }) => return Err(IoError::other(message).into()),
+            None if rendered_state => return Ok(()),
+            None => {
+                return Err(IoError::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed before receiving state",
+                )
+                .into());
+            }
+        }
     }
 }
