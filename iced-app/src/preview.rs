@@ -15,7 +15,7 @@ use iced_runtime::{
 };
 use iced_widget::Theme;
 
-use crate::app::App;
+use iced_fbdev_experiment::app::App;
 
 // Use a standard 16:9 desktop canvas while prototyping the layout.
 const SCREEN_WIDTH: u32 = 1280;

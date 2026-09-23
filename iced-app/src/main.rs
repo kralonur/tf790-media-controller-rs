@@ -1,4 +1,3 @@
-mod app;
 mod preview;
 
 use std::{
@@ -6,6 +5,7 @@ use std::{
     io::{Error as IoError, ErrorKind},
 };
 
+use iced_fbdev_experiment::app::{ARTWORK_SIZE, App};
 use media_client::{ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
 
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            preview::write_ppm(&app::App::from_snapshot(snapshot), output)
+            preview::write_ppm(&App::from_snapshot(snapshot), output)
         }
         Some("--connect") => {
             let Some(output) = args.next() else {
@@ -92,8 +92,7 @@ fn render_connected_state(
     output: std::ffi::OsString,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let config =
-        ConnectionConfig::from_env(app::ARTWORK_SIZE, app::ARTWORK_SIZE).map_err(IoError::other)?;
+    let config = ConnectionConfig::from_env(ARTWORK_SIZE, ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -115,7 +114,7 @@ async fn render_connection(
     loop {
         match client.receive_message().await? {
             Some(ServerMessage::State(snapshot)) => {
-                preview::write_ppm(&app::App::from_snapshot(*snapshot), &output)
+                preview::write_ppm(&App::from_snapshot(*snapshot), &output)
                     .map_err(|error| IoError::other(error.to_string()))?;
                 rendered_state = true;
                 if !watch_updates {

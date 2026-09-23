@@ -4,7 +4,7 @@ use iced_renderer::Renderer;
 use iced_runtime::core::{Alignment, Color, Element, Font, Length};
 use iced_widget::{Button, Column, Container, Row, Slider, Text, Theme};
 use media_model::{MediaState, PlaybackStatus, Track};
-use media_protocol::StateSnapshot;
+use media_protocol::{ClientCommand, StateSnapshot};
 
 // Use a square thumbnail that fits the artwork panel in the desktop preview.
 pub const ARTWORK_SIZE: u32 = 320;
@@ -15,18 +15,37 @@ const SECONDARY_BUTTON_SIZE: f32 = 72.0;
 // The seek slider uses one step per percentage point.
 const PROGRESS_STEPS: u32 = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    Previous,
+    PlayPause,
+    Next,
+    SeekChanged(u32),
+    VolumeChanged(u32),
+    ToggleMute,
+}
+
 pub struct App {
     state: MediaState,
+    player_id: Option<String>,
+    track_id: Option<String>,
 }
 
 impl App {
     pub fn new(state: MediaState) -> Self {
-        Self { state }
+        Self {
+            state,
+            player_id: None,
+            track_id: None,
+        }
     }
 
     pub fn from_snapshot(snapshot: StateSnapshot) -> Self {
-        let (current_track, playback_status, position) = match snapshot.player {
+        let (current_track, playback_status, position, player_id, track_id) = match snapshot.player
+        {
             Some(player) => {
+                let player_id = player.id;
+                let track_id = player.track_id;
                 let status = match player.status.as_str() {
                     "Playing" => PlaybackStatus::Playing,
                     "Paused" => PlaybackStatus::Paused,
@@ -42,21 +61,75 @@ impl App {
                     can_next: player.can_next,
                 };
                 let position = duration_from_microseconds(player.position_us).unwrap_or_default();
-                (Some(track), status, position)
+                (Some(track), status, position, Some(player_id), track_id)
             }
-            None => (None, PlaybackStatus::Stopped, Duration::ZERO),
+            None => (None, PlaybackStatus::Stopped, Duration::ZERO, None, None),
         };
 
-        Self::new(MediaState {
-            current_track,
-            playback_status,
-            position,
-            volume_percent: snapshot.volume,
-            muted: snapshot.muted,
-        })
+        Self {
+            state: MediaState {
+                current_track,
+                playback_status,
+                position,
+                volume_percent: snapshot.volume,
+                muted: snapshot.muted,
+            },
+            player_id,
+            track_id,
+        }
     }
 
-    pub fn view(&self) -> Element<'_, (), Theme, Renderer> {
+    pub fn command_for(&self, message: Message) -> Option<ClientCommand> {
+        match message {
+            Message::VolumeChanged(percent) => Some(ClientCommand::Volume {
+                percent: percent.min(100),
+            }),
+            Message::ToggleMute => Some(ClientCommand::Mute {
+                muted: !self.state.muted,
+            }),
+            Message::Previous => {
+                let track = self.state.current_track.as_ref()?;
+                if !track.can_previous {
+                    return None;
+                }
+                Some(ClientCommand::Previous {
+                    player_id: self.player_id.as_ref()?.clone(),
+                })
+            }
+            Message::PlayPause => Some(ClientCommand::PlayPause {
+                player_id: self.player_id.as_ref()?.clone(),
+            }),
+            Message::Next => {
+                let track = self.state.current_track.as_ref()?;
+                if !track.can_next {
+                    return None;
+                }
+                Some(ClientCommand::Next {
+                    player_id: self.player_id.as_ref()?.clone(),
+                })
+            }
+            Message::SeekChanged(value) => {
+                let track = self.state.current_track.as_ref()?;
+                if !track.can_seek {
+                    return None;
+                }
+                let duration = track.duration.filter(|duration| !duration.is_zero())?;
+                let player_id = self.player_id.as_ref()?.clone();
+                let track_id = self.track_id.as_ref()?.clone();
+                let position_us = duration
+                    .as_micros()
+                    .checked_mul(u128::from(value.min(PROGRESS_STEPS)))?
+                    / u128::from(PROGRESS_STEPS);
+                Some(ClientCommand::Seek {
+                    player_id,
+                    track_id,
+                    position_us: i64::try_from(position_us).ok()?,
+                })
+            }
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
         let track = self.state.current_track.as_ref();
         let status = if track.is_none() {
             "WAITING FOR MEDIA"
@@ -114,7 +187,7 @@ impl App {
             .align_y(Alignment::Center)
             .push(secondary(format_time(position), 18))
             .push(
-                Slider::new(0..=PROGRESS_STEPS, progress_value, |_| ())
+                Slider::new(0..=PROGRESS_STEPS, progress_value, Message::SeekChanged)
                     .style(move |_, _| slider_appearance(seek_enabled))
                     .width(Length::Fill)
                     .height(32),
@@ -133,6 +206,7 @@ impl App {
                 "PREVIOUS",
                 false,
                 track.is_some_and(|track| track.can_previous),
+                Some(Message::Previous),
             ))
             .push(control_button(
                 match self.state.playback_status {
@@ -141,11 +215,13 @@ impl App {
                 },
                 true,
                 track.is_some(),
+                Some(Message::PlayPause),
             ))
             .push(control_button(
                 "NEXT",
                 false,
                 track.is_some_and(|track| track.can_next),
+                Some(Message::Next),
             ));
 
         let mut details = Column::new()
@@ -182,7 +258,7 @@ impl App {
                 .push(secondary("PC VOLUME", 18))
                 .push(label(format!("{volume}%"), 28, color(164, 230, 199)))
                 .push(
-                    Slider::new(0..=100, volume, |_| ())
+                    Slider::new(0..=100, volume, Message::VolumeChanged)
                         .style(|_, _| slider_appearance(true))
                         .width(Length::Fill)
                         .height(40),
@@ -191,8 +267,9 @@ impl App {
                     if self.state.muted { "UNMUTE" } else { "MUTE" },
                     false,
                     true,
+                    Some(Message::ToggleMute),
                 ))
-                .push(control_button("SETTINGS", false, true)),
+                .push(control_button("SETTINGS", false, false, None)),
         )
         .padding([10, 24])
         .width(Length::Fill)
@@ -225,8 +302,8 @@ fn secondary(text: impl Into<String>, size: u32) -> Text<'static, Theme, Rendere
 }
 
 fn card<'a>(
-    content: impl Into<Element<'a, (), Theme, Renderer>>,
-) -> Container<'a, (), Theme, Renderer> {
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer> {
     Container::new(content).style(|_| {
         iced_widget::container::Style::default()
             .background(color(27, 42, 57))
@@ -242,7 +319,8 @@ fn control_button(
     text: &'static str,
     primary: bool,
     enabled: bool,
-) -> Button<'static, (), Theme, Renderer> {
+    message: Option<Message>,
+) -> Button<'static, Message, Theme, Renderer> {
     let size = if primary {
         PRIMARY_BUTTON_SIZE
     } else {
@@ -284,7 +362,10 @@ fn control_button(
         }
     });
 
-    if enabled { button.on_press(()) } else { button }
+    match (enabled, message) {
+        (true, Some(message)) => button.on_press(message),
+        _ => button,
+    }
 }
 
 fn slider_appearance(enabled: bool) -> iced_widget::slider::Style {
