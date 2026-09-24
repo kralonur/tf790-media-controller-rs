@@ -17,16 +17,24 @@ use rustls::{
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
 
+mod session;
+
+pub use session::{MediaSession, SessionEvent};
+
 pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 
 // The media server negotiates this application protocol over TLS.
 const ALPN_PROTOCOL: &[u8] = b"tf790-media/2";
 // Port zero asks the operating system to allocate an ephemeral local UDP port.
 const CLIENT_BIND_PORT: u16 = 0;
-const HOST_ENV: &str = "MEDIA_HOST";
-const TOKEN_ENV: &str = "MEDIA_TOKEN";
-const CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
+const HOST_ENV: &str = "TF790_HOST";
+const TOKEN_ENV: &str = "TF790_TOKEN";
+const CERTIFICATE_SHA256_ENV: &str = "TF790_QUIC_CERT_SHA256";
+const LEGACY_HOST_ENV: &str = "MEDIA_HOST";
+const LEGACY_TOKEN_ENV: &str = "MEDIA_TOKEN";
+const LEGACY_CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
 
+#[derive(Clone)]
 pub struct ConnectionConfig {
     pub remote_addr: SocketAddr,
     pub server_name: String,
@@ -38,15 +46,23 @@ pub struct ConnectionConfig {
 
 impl ConnectionConfig {
     pub fn from_env(artwork_width: u32, artwork_height: u32) -> ClientResult<Self> {
-        let host = required_env(HOST_ENV)?;
-        let token = required_env(TOKEN_ENV)?;
+        let host = required_env_from(HOST_ENV, LEGACY_HOST_ENV)?;
+        Self::from_env_with_host(&host, artwork_width, artwork_height)
+    }
+
+    pub fn from_env_with_host(
+        host: &str,
+        artwork_width: u32,
+        artwork_height: u32,
+    ) -> ClientResult<Self> {
+        let token = required_env_from(TOKEN_ENV, LEGACY_TOKEN_ENV)?;
         if token.is_empty() {
             return Err(
                 IoError::new(ErrorKind::InvalidInput, format!("{TOKEN_ENV} is empty")).into(),
             );
         }
-        let fingerprint = required_env(CERTIFICATE_SHA256_ENV)?;
-        let (remote_addr, server_name) = parse_host(&host)?;
+        let fingerprint = required_env_from(CERTIFICATE_SHA256_ENV, LEGACY_CERTIFICATE_SHA256_ENV)?;
+        let (remote_addr, server_name) = parse_host(host)?;
         let certificate_sha256 = parse_fingerprint(&fingerprint)?;
 
         Ok(Self {
@@ -56,6 +72,18 @@ impl ConnectionConfig {
             certificate_sha256,
             artwork_width,
             artwork_height,
+        })
+    }
+
+    pub fn with_host(&self, host: &str) -> ClientResult<Self> {
+        let (remote_addr, server_name) = parse_host(host)?;
+        Ok(Self {
+            remote_addr,
+            server_name,
+            token: self.token.clone(),
+            certificate_sha256: self.certificate_sha256,
+            artwork_width: self.artwork_width,
+            artwork_height: self.artwork_height,
         })
     }
 }
@@ -144,18 +172,33 @@ impl ArtworkReceiver {
     }
 }
 
-fn required_env(name: &str) -> ClientResult<String> {
-    match std::env::var(name) {
-        Ok(value) => Ok(value),
-        Err(VarError::NotPresent) => {
-            Err(IoError::new(ErrorKind::NotFound, format!("{name} is not set")).into())
+fn required_env_from(primary: &str, legacy: &str) -> ClientResult<String> {
+    let value = match std::env::var(primary) {
+        Ok(value) => value,
+        Err(VarError::NotPresent) => match std::env::var(legacy) {
+            Ok(value) => value,
+            Err(VarError::NotPresent) => {
+                return Err(
+                    IoError::new(ErrorKind::NotFound, format!("{primary} is not set")).into(),
+                );
+            }
+            Err(VarError::NotUnicode(_)) => {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    format!("{legacy} must be valid UTF-8"),
+                )
+                .into());
+            }
+        },
+        Err(VarError::NotUnicode(_)) => {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!("{primary} must be valid UTF-8"),
+            )
+            .into());
         }
-        Err(VarError::NotUnicode(_)) => Err(IoError::new(
-            ErrorKind::InvalidData,
-            format!("{name} must be valid UTF-8"),
-        )
-        .into()),
-    }
+    };
+    Ok(value)
 }
 
 fn parse_host(value: &str) -> ClientResult<(SocketAddr, String)> {

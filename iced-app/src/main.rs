@@ -11,8 +11,8 @@ use std::{
 
 use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message};
 use iced_runtime::core::{Point, event, mouse};
-use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaClient};
-use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
+use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
+use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
@@ -156,7 +156,8 @@ fn render_connected_state(
     touch_events: Option<tokio::sync::mpsc::UnboundedReceiver<TouchUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let initial_app = App::from_snapshot(fixture_snapshot("empty")?);
+    let mut initial_app = App::from_snapshot(fixture_snapshot("empty")?);
+    initial_app.set_connected(false);
     target.render(&initial_app, mouse::Cursor::Unavailable)?;
     let config = ConnectionConfig::from_env(ARTWORK_SIZE, ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -181,49 +182,61 @@ async fn render_connection(
     watch_updates: bool,
     initial_app: App,
 ) -> ClientResult<()> {
-    let mut client = MediaClient::connect(config).await?;
-    let mut artwork_receiver = client.artwork_receiver();
+    let mut session = MediaSession::spawn(config);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = Some(initial_app);
     let mut current_artwork: Option<ArtworkFrame> = None;
-    let mut rendered_state = false;
     let mut down = false;
     let mut last_point = None;
     let mut cursor = mouse::Cursor::Unavailable;
 
     loop {
         tokio::select! {
-            incoming = client.receive_message() => match incoming? {
-                Some(ServerMessage::State(snapshot)) => {
-                    let mut app = App::from_snapshot(*snapshot);
+            event = session.receive() => match event {
+                Some(SessionEvent::Connecting) => {
+                    if let Some(app) = current_app.as_mut() {
+                        app.set_connected(false);
+                        target.render(app, cursor)?;
+                    }
+                }
+                Some(SessionEvent::Connected) => {
+                    if let Some(app) = current_app.as_mut() {
+                        app.set_connected(true);
+                        target.render(app, cursor)?;
+                    }
+                }
+                Some(SessionEvent::State(snapshot)) => {
+                    let mut app = App::from_snapshot(snapshot);
                     if let Some(frame) = &current_artwork {
                         app.apply_artwork(frame.clone());
                     }
                     target.render(&app, cursor)?;
                     current_app = Some(app);
-                    rendered_state = true;
                     if !watch_updates {
                         return Ok(());
                     }
                 }
-                Some(ServerMessage::Error { message }) => return Err(IoError::other(message).into()),
-                None if rendered_state => return Ok(()),
+                Some(SessionEvent::Artwork(frame)) => {
+                    current_artwork = Some(frame.clone());
+                    if let Some(app) = current_app.as_mut()
+                        && app.apply_artwork(frame)
+                    {
+                        target.render(app, cursor)?;
+                    }
+                }
+                Some(SessionEvent::Disconnected(_reason)) => {
+                    if let Some(app) = current_app.as_mut() {
+                        app.set_connected(false);
+                        target.render(app, cursor)?;
+                    }
+                }
                 None => {
                     return Err(IoError::new(
                         ErrorKind::UnexpectedEof,
-                        "connection closed before receiving state",
+                        "media session stopped",
                     )
                     .into());
-                }
-            },
-            artwork = artwork_receiver.receive_next() => {
-                let frame = artwork?;
-                current_artwork = Some(frame.clone());
-                if let Some(app) = current_app.as_mut()
-                    && app.apply_artwork(frame)
-                {
-                    target.render(app, cursor)?;
                 }
             },
             touch = async {
@@ -271,8 +284,10 @@ async fn render_connection(
                                     _ => app.command_for(message),
                                 };
                                 app.apply_local_message(message);
-                                if let Some(command) = command {
-                                    client.send_command(&command).await?;
+                                if let Some(command) = command
+                                    && !session.send_command(command)
+                                {
+                                    return Err(IoError::other("media session stopped").into());
                                 }
                             }
                             cursor = if down {
@@ -296,7 +311,9 @@ async fn render_connection(
                         .as_ref()
                         .and_then(|app: &App| app.command_for(message))
                         .ok_or_else(|| IoError::other("command is unavailable in the current state"))?;
-                    client.send_command(&command).await?;
+                    if !session.send_command(command) {
+                        return Err(IoError::other("media session stopped").into());
+                    }
                 }
                 None => input_open = false,
             }

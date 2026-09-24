@@ -33,6 +33,7 @@ pub enum Message {
 
 pub struct App {
     state: MediaState,
+    connected: bool,
     player_id: Option<String>,
     track_id: Option<String>,
     artwork_key: Option<String>,
@@ -43,6 +44,7 @@ impl App {
     pub fn new(state: MediaState) -> Self {
         Self {
             state,
+            connected: true,
             player_id: None,
             track_id: None,
             artwork_key: None,
@@ -100,11 +102,16 @@ impl App {
                 volume_percent: snapshot.volume,
                 muted: snapshot.muted,
             },
+            connected: true,
             player_id,
             track_id,
             artwork_key,
             artwork: None,
         }
+    }
+
+    pub fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
     }
 
     pub fn apply_artwork(&mut self, frame: ArtworkFrame) -> bool {
@@ -116,6 +123,10 @@ impl App {
     }
 
     pub fn command_for(&self, message: Message) -> Option<ClientCommand> {
+        if !self.connected {
+            return None;
+        }
+
         match message {
             Message::VolumeChanged(percent) => Some(ClientCommand::Volume {
                 percent: percent.min(100),
@@ -225,10 +236,12 @@ impl App {
         let position = duration
             .map(|duration| self.state.position.min(duration))
             .unwrap_or(self.state.position);
-        let seek_enabled = track.is_some_and(|track| track.can_seek)
+        let seek_enabled = self.connected
+            && track.is_some_and(|track| track.can_seek)
             && duration.is_some_and(|duration| !duration.is_zero());
         let progress_value = progress_value(position, duration);
         let volume = self.state.volume_percent.min(100);
+        let volume_enabled = self.connected;
 
         let header = Row::new()
             .spacing(20)
@@ -236,7 +249,10 @@ impl App {
             .push(label("TF / MEDIA", 28, color(164, 230, 199)))
             .push(secondary("DESKTOP REMOTE", 18))
             .push(Container::new("").width(Length::Fill))
-            .push(secondary("LOCAL PREVIEW", 18));
+            .push(secondary(
+                if self.connected { "ONLINE" } else { "OFFLINE" },
+                18,
+            ));
 
         let artwork_content: Element<'_, Message, Theme, Renderer> = match &self.artwork {
             Some(handle) => Image::new(handle.clone())
@@ -286,7 +302,7 @@ impl App {
             .push(control_button(
                 "PREVIOUS",
                 false,
-                track.is_some_and(|track| track.can_previous),
+                self.connected && track.is_some_and(|track| track.can_previous),
                 Some(Message::Previous),
             ))
             .push(control_button(
@@ -295,13 +311,13 @@ impl App {
                     PlaybackStatus::Paused | PlaybackStatus::Stopped => "PLAY",
                 },
                 true,
-                track.is_some(),
+                self.connected && track.is_some(),
                 Some(Message::PlayPause),
             ))
             .push(control_button(
                 "NEXT",
                 false,
-                track.is_some_and(|track| track.can_next),
+                self.connected && track.is_some_and(|track| track.can_next),
                 Some(Message::Next),
             ));
 
@@ -341,14 +357,14 @@ impl App {
                 .push(
                     Slider::new(0..=100, volume, Message::VolumeChanged)
                         .on_release(Message::VolumeReleased)
-                        .style(|_, _| slider_appearance(true))
+                        .style(move |_, _| slider_appearance(volume_enabled))
                         .width(Length::Fill)
                         .height(40),
                 )
                 .push(control_button(
                     if self.state.muted { "UNMUTE" } else { "MUTE" },
                     false,
-                    true,
+                    self.connected,
                     Some(Message::ToggleMute),
                 ))
                 .push(control_button("SETTINGS", false, false, None)),
