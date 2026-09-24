@@ -6,6 +6,7 @@ members = ["media-model", "media-protocol", "media-client", "iced-app"]
 iced_renderer = "0.14.0"
 iced_runtime = "0.14.0"
 iced_widget = "0.14.2"
+libc = "0.2"
 quinn = "0.11"
 ring = "0.17"
 rustls = "0.23"

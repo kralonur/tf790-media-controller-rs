@@ -1,0 +1,163 @@
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::fd::AsRawFd,
+    ptr::NonNull,
+};
+
+use iced_runtime::core::{Color, Size};
+
+use crate::{App, preview};
+
+// The TF790 panel's geometry, used only when FBIOGET_VSCREENINFO is unavailable.
+const DEFAULT_WIDTH: u32 = 1600;
+const DEFAULT_HEIGHT: u32 = 600;
+// The target device exposes its panel through the primary Linux framebuffer node.
+const FRAMEBUFFER_DEVICE: &str = "/dev/fb0";
+// The TF790 framebuffer exposes two 32-bit panel buffers in its shared-memory window.
+const FRAMEBUFFER_BUFFER_COUNT: usize = 2;
+// FBIOGET_VSCREENINFO from the Linux framebuffer UAPI.
+const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+
+#[repr(C)]
+struct FbVarScreeninfo {
+    xres: u32,
+    yres: u32,
+    xres_virtual: u32,
+    yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    _remaining_fields: [u8; 132],
+}
+
+struct Panel {
+    _device: File,
+    pixels: NonNull<u32>,
+    bytes: usize,
+    width: u32,
+    height: u32,
+}
+
+impl Panel {
+    fn open() -> io::Result<Self> {
+        let device = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(FRAMEBUFFER_DEVICE)?;
+        let (width, height) = query_screen_resolution(&device);
+        if width != DEFAULT_WIDTH || height != DEFAULT_HEIGHT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "expected TF790 framebuffer {DEFAULT_WIDTH}x{DEFAULT_HEIGHT}, found {width}x{height}"
+                ),
+            ));
+        }
+        let bytes = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
+            .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<u32>()))
+            .and_then(|buffer| buffer.checked_mul(FRAMEBUFFER_BUFFER_COUNT))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid panel geometry"))?;
+
+        // SAFETY: `device` is an open framebuffer node and `bytes` covers the two 32-bit
+        // TF790 panel buffers. The mapping is kept alive with `device` and unmapped in Drop.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                device.as_raw_fd(),
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(pixels) = NonNull::new(mapping.cast::<u32>()) else {
+            // SAFETY: `mapping` is the mapping returned above, and no `Panel` owns it yet.
+            unsafe { libc::munmap(mapping, bytes) };
+            return Err(io::Error::other("mmap returned a null framebuffer pointer"));
+        };
+
+        Ok(Self {
+            _device: device,
+            pixels,
+            bytes,
+            width,
+            height,
+        })
+    }
+
+    fn size(&self) -> Size<u32> {
+        Size::new(self.width, self.height)
+    }
+
+    fn blit_rgba(&mut self, rgba: &[u8]) -> io::Result<()> {
+        let width = usize::try_from(self.width).map_err(|_| invalid_frame())?;
+        let height = usize::try_from(self.height).map_err(|_| invalid_frame())?;
+        let expected_bytes = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(invalid_frame)?;
+        if rgba.len() != expected_bytes {
+            return Err(invalid_frame());
+        }
+
+        for y in 0..height {
+            for x in 0..width {
+                let source = (y * width + x) * 4;
+                // TF790's framebuffer uses 0xAARRGGBB words.
+                let pixel = (u32::from(rgba[source + 3]) << 24)
+                    | (u32::from(rgba[source]) << 16)
+                    | (u32::from(rgba[source + 1]) << 8)
+                    | u32::from(rgba[source + 2]);
+                // The display engine scans the buffer transposed and vertically flipped.
+                let destination = x * height + (height - 1 - y);
+                // SAFETY: bounds above ensure `destination < width * height`, which is the
+                // first of the two mapped panel buffers; the map is u32-aligned by mmap.
+                unsafe { self.pixels.as_ptr().add(destination).write(pixel) };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // SAFETY: this is the pointer and exact length returned by mmap in `open`.
+        unsafe { libc::munmap(self.pixels.as_ptr().cast(), self.bytes) };
+    }
+}
+
+pub fn write(app: &App) -> io::Result<()> {
+    let mut panel = Panel::open()?;
+    let rgba = preview::render_rgba(app, panel.size(), 1.0, Color::BLACK);
+    panel.blit_rgba(&rgba)
+}
+
+fn query_screen_resolution(device: &File) -> (u32, u32) {
+    let mut screen = std::mem::MaybeUninit::<FbVarScreeninfo>::zeroed();
+    // SAFETY: `FbVarScreeninfo` has the Linux UAPI layout through the fields we read and
+    // padding for the remaining fields; ioctl initializes the complete struct on success.
+    let result =
+        unsafe { libc::ioctl(device.as_raw_fd(), FBIOGET_VSCREENINFO, screen.as_mut_ptr()) };
+    if result == 0 {
+        // SAFETY: the successful ioctl wrote a complete `FbVarScreeninfo` above.
+        let screen = unsafe { screen.assume_init() };
+        if screen.xres > 0 && screen.yres > 0 {
+            return (screen.xres, screen.yres);
+        }
+    }
+
+    (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+}
+
+fn invalid_frame() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "framebuffer image does not match the panel geometry",
+    )
+}

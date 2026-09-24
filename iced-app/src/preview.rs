@@ -17,12 +17,27 @@ use iced_widget::Theme;
 
 use iced_fbdev_experiment::app::App;
 
-// Use a standard 16:9 desktop canvas while prototyping the layout.
-const SCREEN_WIDTH: u32 = 1280;
-const SCREEN_HEIGHT: u32 = 720;
+// Use a 16:9 logical canvas for preview and framebuffer rendering.
+pub(super) const SCREEN_WIDTH: u32 = 1280;
+pub(super) const SCREEN_HEIGHT: u32 = 720;
 
 pub fn write_ppm(app: &App, path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
-    let screen = Size::new(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32);
+    let size = Size::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+    let rgba = render_rgba(app, size, 1.0, Color::TRANSPARENT);
+    let mut output = BufWriter::new(File::create(path)?);
+    write!(output, "P6\n{SCREEN_WIDTH} {SCREEN_HEIGHT}\n255\n")?;
+    for pixel in rgba.as_chunks::<4>().0 {
+        output.write_all(&pixel[..3])?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+pub fn render_rgba(app: &App, output_size: Size<u32>, scale: f32, background: Color) -> Vec<u8> {
+    let screen = Size::new(
+        output_size.width as f32 / scale,
+        output_size.height as f32 / scale,
+    );
     let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
     let mut ui = UserInterface::build(
         app.view(),
@@ -37,16 +52,5 @@ pub fn write_ppm(app: &App, path: impl AsRef<Path>) -> Result<(), Box<dyn Error>
         mouse::Cursor::Unavailable,
     );
 
-    let rgba = renderer.screenshot(
-        Size::new(SCREEN_WIDTH, SCREEN_HEIGHT),
-        1.0,
-        Color::TRANSPARENT,
-    );
-    let mut output = BufWriter::new(File::create(path)?);
-    write!(output, "P6\n{SCREEN_WIDTH} {SCREEN_HEIGHT}\n255\n")?;
-    for pixel in rgba.as_chunks::<4>().0 {
-        output.write_all(&pixel[..3])?;
-    }
-    output.flush()?;
-    Ok(())
+    renderer.screenshot(output_size, scale, background)
 }
