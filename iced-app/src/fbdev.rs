@@ -5,9 +5,17 @@ use std::{
     ptr::NonNull,
 };
 
-use iced_runtime::core::{Color, Size};
+use iced_renderer::Renderer;
+use iced_runtime::{
+    core::{
+        Color, Font, Pixels, Size, clipboard, event, mouse,
+        renderer::{self, Headless},
+    },
+    user_interface::{self, UserInterface},
+};
+use iced_widget::Theme;
 
-use crate::{App, preview};
+use crate::{App, Message};
 
 // The TF790 panel's geometry, used only when FBIOGET_VSCREENINFO is unavailable.
 const DEFAULT_WIDTH: u32 = 1600;
@@ -37,6 +45,8 @@ pub struct Panel {
     bytes: usize,
     width: u32,
     height: u32,
+    renderer: Renderer,
+    cache: user_interface::Cache,
 }
 
 impl Panel {
@@ -88,11 +98,39 @@ impl Panel {
             bytes,
             width,
             height,
+            renderer: Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+            cache: user_interface::Cache::new(),
         })
     }
 
-    fn size(&self) -> Size<u32> {
+    pub fn size(&self) -> Size<u32> {
         Size::new(self.width, self.height)
+    }
+
+    fn layout_size(&self) -> Size<f32> {
+        Size::new(self.width as f32, self.height as f32)
+    }
+
+    pub fn update(
+        &mut self,
+        app: &App,
+        events: &[event::Event],
+        cursor: mouse::Cursor,
+    ) -> Vec<Message> {
+        let cache = std::mem::replace(&mut self.cache, user_interface::Cache::new());
+        let mut ui =
+            UserInterface::build(app.view(), self.layout_size(), cache, &mut self.renderer);
+        let mut clipboard = clipboard::Null;
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            events,
+            cursor,
+            &mut self.renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        self.cache = ui.into_cache();
+        messages
     }
 
     fn blit_rgba(&mut self, rgba: &[u8]) -> io::Result<()> {
@@ -134,12 +172,22 @@ impl Drop for Panel {
 
 pub fn write(app: &App) -> io::Result<()> {
     let mut panel = Panel::open()?;
-    panel.render(app)
+    panel.render(app, mouse::Cursor::Unavailable)
 }
 
 impl Panel {
-    pub fn render(&mut self, app: &App) -> io::Result<()> {
-        let rgba = preview::render_rgba(app, self.size(), 1.0, Color::BLACK);
+    pub fn render(&mut self, app: &App, cursor: mouse::Cursor) -> io::Result<()> {
+        let cache = std::mem::replace(&mut self.cache, user_interface::Cache::new());
+        let mut ui =
+            UserInterface::build(app.view(), self.layout_size(), cache, &mut self.renderer);
+        ui.draw(
+            &mut self.renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            cursor,
+        );
+        self.cache = ui.into_cache();
+        let rgba = self.renderer.screenshot(self.size(), 1.0, Color::BLACK);
         self.blit_rgba(&rgba)
     }
 }

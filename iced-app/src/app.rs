@@ -25,7 +25,9 @@ pub enum Message {
     PlayPause,
     Next,
     SeekChanged(u32),
+    SeekReleased,
     VolumeChanged(u32),
+    VolumeReleased,
     ToggleMute,
 }
 
@@ -118,6 +120,9 @@ impl App {
             Message::VolumeChanged(percent) => Some(ClientCommand::Volume {
                 percent: percent.min(100),
             }),
+            Message::VolumeReleased => Some(ClientCommand::Volume {
+                percent: self.state.volume_percent.min(100),
+            }),
             Message::ToggleMute => Some(ClientCommand::Mute {
                 muted: !self.state.muted,
             }),
@@ -142,6 +147,13 @@ impl App {
                     player_id: self.player_id.as_ref()?.clone(),
                 })
             }
+            Message::SeekReleased => {
+                let duration = self.state.current_track.as_ref()?.duration?;
+                self.command_for(Message::SeekChanged(progress_value(
+                    self.state.position,
+                    Some(duration),
+                )))
+            }
             Message::SeekChanged(value) => {
                 let track = self.state.current_track.as_ref()?;
                 if !track.can_seek {
@@ -159,6 +171,34 @@ impl App {
                     track_id,
                     position_us: i64::try_from(position_us).ok()?,
                 })
+            }
+        }
+    }
+
+    pub fn apply_local_message(&mut self, message: Message) {
+        match message {
+            Message::SeekChanged(value) => {
+                if let Some(track) = self.state.current_track.as_ref()
+                    && track.can_seek
+                    && let Some(duration) = track.duration.filter(|duration| !duration.is_zero())
+                {
+                    self.state.position = duration
+                        .mul_f64(f64::from(value.min(PROGRESS_STEPS)) / f64::from(PROGRESS_STEPS));
+                }
+            }
+            Message::VolumeChanged(value) => {
+                self.state.volume_percent = value.min(100);
+            }
+            Message::ToggleMute => {
+                self.state.muted = !self.state.muted;
+            }
+            Message::PlayPause => {
+                self.state.playback_status = match self.state.playback_status {
+                    PlaybackStatus::Playing => PlaybackStatus::Paused,
+                    PlaybackStatus::Paused | PlaybackStatus::Stopped => PlaybackStatus::Playing,
+                };
+            }
+            Message::Previous | Message::Next | Message::SeekReleased | Message::VolumeReleased => {
             }
         }
     }
@@ -228,6 +268,7 @@ impl App {
             .push(secondary(format_time(position), 18))
             .push(
                 Slider::new(0..=PROGRESS_STEPS, progress_value, Message::SeekChanged)
+                    .on_release(Message::SeekReleased)
                     .style(move |_, _| slider_appearance(seek_enabled))
                     .width(Length::Fill)
                     .height(32),
@@ -299,6 +340,7 @@ impl App {
                 .push(label(format!("{volume}%"), 28, color(164, 230, 199)))
                 .push(
                     Slider::new(0..=100, volume, Message::VolumeChanged)
+                        .on_release(Message::VolumeReleased)
                         .style(|_, _| slider_appearance(true))
                         .width(Length::Fill)
                         .height(40),

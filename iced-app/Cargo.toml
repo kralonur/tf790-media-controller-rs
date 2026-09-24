@@ -10,7 +10,8 @@ iced_widget = { workspace = true, features = ["image"] }
 media-client = { path = "../media-client" }
 media-model = { path = "../media-model" }
 media-protocol = { path = "../media-protocol" }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+evdev = { workspace = true }
 libc = { workspace = true }

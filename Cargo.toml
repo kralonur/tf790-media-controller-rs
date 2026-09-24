@@ -3,6 +3,7 @@ resolver = "3"
 members = ["media-model", "media-protocol", "media-client", "iced-app"]
 
 [workspace.dependencies]
+evdev = "0.13.2"
 iced_renderer = "0.14.0"
 iced_runtime = "0.14.0"
 iced_widget = "0.14.2"

@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod fbdev;
+#[cfg(target_os = "linux")]
+mod input;
 mod preview;
 
 use std::{
@@ -8,6 +10,7 @@ use std::{
 };
 
 use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message};
+use iced_runtime::core::{Point, event, mouse};
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,20 +23,29 @@ const DEMO_POSITION_US: i64 = 42_000_000;
 const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
 
+enum TouchUpdate {
+    Frame {
+        x: u32,
+        y: u32,
+        pressed: Option<bool>,
+    },
+    Error(String),
+}
+
 enum RenderTarget {
     Ppm(std::path::PathBuf),
     #[cfg(target_os = "linux")]
-    Framebuffer(fbdev::Panel),
+    Framebuffer(Box<fbdev::Panel>),
 }
 
 impl RenderTarget {
-    fn render(&mut self, app: &App) -> Result<(), IoError> {
+    fn render(&mut self, app: &App, cursor: mouse::Cursor) -> Result<(), IoError> {
         match self {
             Self::Ppm(path) => {
                 preview::write_ppm(app, path).map_err(|error| IoError::other(error.to_string()))
             }
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.render(app),
+            Self::Framebuffer(panel) => panel.render(app, cursor),
         }
     }
 }
@@ -77,7 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            render_connected_state(RenderTarget::Ppm(output.into()), false)
+            render_connected_state(RenderTarget::Ppm(output.into()), None, false)
         }
         Some("--watch") => {
             let Some(output) = args.next() else {
@@ -86,16 +98,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            render_connected_state(RenderTarget::Ppm(output.into()), true)
+            render_connected_state(RenderTarget::Ppm(output.into()), None, true)
         }
         #[cfg(target_os = "linux")]
         Some("--watch-fbdev") => {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            let mut panel = fbdev::Panel::open()?;
-            panel.render(&App::from_snapshot(fixture_snapshot("empty")?))?;
-            render_connected_state(RenderTarget::Framebuffer(panel), true)
+            let panel = fbdev::Panel::open()?;
+            let size = panel.size();
+            let touch_events = input::start(size.width, size.height)?;
+            render_connected_state(
+                RenderTarget::Framebuffer(Box::new(panel)),
+                Some(touch_events),
+                true,
+            )
         }
         _ => Err(USAGE.into()),
     }
@@ -134,13 +151,25 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
     }
 }
 
-fn render_connected_state(target: RenderTarget, watch_updates: bool) -> Result<(), Box<dyn Error>> {
+fn render_connected_state(
+    mut target: RenderTarget,
+    touch_events: Option<tokio::sync::mpsc::UnboundedReceiver<TouchUpdate>>,
+    watch_updates: bool,
+) -> Result<(), Box<dyn Error>> {
+    let initial_app = App::from_snapshot(fixture_snapshot("empty")?);
+    target.render(&initial_app, mouse::Cursor::Unavailable)?;
     let config = ConnectionConfig::from_env(ARTWORK_SIZE, ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime
-        .block_on(render_connection(config, target, watch_updates))
+        .block_on(render_connection(
+            config,
+            target,
+            touch_events,
+            watch_updates,
+            initial_app,
+        ))
         .map_err(IoError::other)?;
     Ok(())
 }
@@ -148,15 +177,20 @@ fn render_connected_state(target: RenderTarget, watch_updates: bool) -> Result<(
 async fn render_connection(
     config: ConnectionConfig,
     mut target: RenderTarget,
+    mut touch_events: Option<tokio::sync::mpsc::UnboundedReceiver<TouchUpdate>>,
     watch_updates: bool,
+    initial_app: App,
 ) -> ClientResult<()> {
     let mut client = MediaClient::connect(config).await?;
     let mut artwork_receiver = client.artwork_receiver();
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
-    let mut current_app = None;
+    let mut current_app = Some(initial_app);
     let mut current_artwork: Option<ArtworkFrame> = None;
     let mut rendered_state = false;
+    let mut down = false;
+    let mut last_point = None;
+    let mut cursor = mouse::Cursor::Unavailable;
 
     loop {
         tokio::select! {
@@ -166,7 +200,7 @@ async fn render_connection(
                     if let Some(frame) = &current_artwork {
                         app.apply_artwork(frame.clone());
                     }
-                    target.render(&app)?;
+                    target.render(&app, cursor)?;
                     current_app = Some(app);
                     rendered_state = true;
                     if !watch_updates {
@@ -189,8 +223,70 @@ async fn render_connection(
                 if let Some(app) = current_app.as_mut()
                     && app.apply_artwork(frame)
                 {
-                    target.render(app)?;
+                    target.render(app, cursor)?;
                 }
+            },
+            touch = async {
+                if let Some(receiver) = touch_events.as_mut() {
+                    receiver.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            } => match touch {
+                Some(TouchUpdate::Frame { x, y, pressed }) => {
+                    let point = Point::new(x as f32, y as f32);
+                    let mut events = Vec::with_capacity(2);
+                    if last_point != Some(point) {
+                        events.push(event::Event::Mouse(mouse::Event::CursorMoved {
+                            position: point,
+                        }));
+                    }
+                    if let Some(next_down) = pressed
+                        && next_down != down
+                    {
+                        events.push(event::Event::Mouse(if next_down {
+                            mouse::Event::ButtonPressed(mouse::Button::Left)
+                        } else {
+                            mouse::Event::ButtonReleased(mouse::Button::Left)
+                        }));
+                        down = next_down;
+                    }
+
+                    if !events.is_empty() {
+                        let cursor_for_event = mouse::Cursor::Available(point);
+                        let messages = match &mut target {
+                            #[cfg(target_os = "linux")]
+                            RenderTarget::Framebuffer(panel) => current_app
+                                .as_ref()
+                                .map(|app| panel.update(app, &events, cursor_for_event))
+                                .unwrap_or_default(),
+                            RenderTarget::Ppm(_) => Vec::new(),
+                        };
+                        if let Some(app) = current_app.as_mut()
+                            && !messages.is_empty()
+                        {
+                            for message in messages {
+                                let command = match message {
+                                    Message::SeekChanged(_) | Message::VolumeChanged(_) => None,
+                                    _ => app.command_for(message),
+                                };
+                                app.apply_local_message(message);
+                                if let Some(command) = command {
+                                    client.send_command(&command).await?;
+                                }
+                            }
+                            cursor = if down {
+                                mouse::Cursor::Available(point)
+                            } else {
+                                mouse::Cursor::Unavailable
+                            };
+                            target.render(app, cursor)?;
+                        }
+                        last_point = Some(point);
+                    }
+                }
+                Some(TouchUpdate::Error(error)) => return Err(IoError::other(error).into()),
+                None => touch_events = None,
             },
             line = input.next_line(), if input_open => match line? {
                 Some(line) if line.trim().is_empty() => {}

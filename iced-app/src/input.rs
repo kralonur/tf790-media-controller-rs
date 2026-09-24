@@ -1,0 +1,163 @@
+use std::{
+    io::{self, ErrorKind},
+    path::PathBuf,
+    thread,
+};
+
+use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::TouchUpdate;
+
+// Default touchscreen event node used by the TF790 target project.
+const DEFAULT_INPUT_PATH: &str = "/dev/input/event0";
+
+#[derive(Clone, Copy)]
+struct AxisRange {
+    minimum: i32,
+    maximum: i32,
+}
+
+struct TouchReader {
+    device: Device,
+    x_range: AxisRange,
+    y_range: AxisRange,
+    width: u32,
+    height: u32,
+    raw_x: i32,
+    raw_y: i32,
+}
+
+impl TouchReader {
+    fn open(width: u32, height: u32) -> io::Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "touch input requires nonzero screen dimensions",
+            ));
+        }
+
+        let path = std::env::var_os("TF790_INPUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_INPUT_PATH));
+        let device = Device::open(path)?;
+        let (x_range, raw_x) = axis_range(&device, AbsoluteAxisCode::ABS_X, "X")?;
+        let (y_range, raw_y) = axis_range(&device, AbsoluteAxisCode::ABS_Y, "Y")?;
+        device.set_nonblocking(false)?;
+
+        Ok(Self {
+            device,
+            x_range,
+            y_range,
+            width,
+            height,
+            raw_x,
+            raw_y,
+        })
+    }
+
+    fn read_events(&mut self, sender: UnboundedSender<TouchUpdate>) -> io::Result<()> {
+        let Self {
+            device,
+            x_range,
+            y_range,
+            width,
+            height,
+            raw_x,
+            raw_y,
+        } = self;
+        let mut pressed = false;
+        let mut pending_pressed = None;
+        let mut position_changed = false;
+
+        loop {
+            for event in device.fetch_events()? {
+                match event.event_type() {
+                    EventType::ABSOLUTE if event.code() == AbsoluteAxisCode::ABS_X.0 => {
+                        *raw_x = event.value();
+                        position_changed = true;
+                    }
+                    EventType::ABSOLUTE if event.code() == AbsoluteAxisCode::ABS_Y.0 => {
+                        *raw_y = event.value();
+                        position_changed = true;
+                    }
+                    EventType::KEY if event.code() == KeyCode::BTN_TOUCH.0 => {
+                        pending_pressed = Some(event.value() != 0);
+                    }
+                    EventType::SYNCHRONIZATION
+                        if event.code() == SynchronizationCode::SYN_REPORT.0 =>
+                    {
+                        let next_pressed = pending_pressed.take();
+                        let state_changed = next_pressed.is_some_and(|value| value != pressed);
+                        if state_changed || (pressed && position_changed) {
+                            let input = TouchUpdate::Frame {
+                                x: map_axis(*raw_x, *x_range, *width),
+                                y: map_axis(*raw_y, *y_range, *height),
+                                pressed: next_pressed.filter(|value| *value != pressed),
+                            };
+                            if sender.send(input).is_err() {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(next_pressed) = next_pressed {
+                            pressed = next_pressed;
+                        }
+                        position_changed = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn start(width: u32, height: u32) -> io::Result<UnboundedReceiver<TouchUpdate>> {
+    let mut reader = TouchReader::open(width, height)?;
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let error_sender = sender.clone();
+    drop(
+        thread::Builder::new()
+            .name("tf790-touch".to_owned())
+            .spawn(move || {
+                if let Err(error) = reader.read_events(sender) {
+                    let _ = error_sender.send(TouchUpdate::Error(error.to_string()));
+                }
+            })?,
+    );
+
+    Ok(receiver)
+}
+
+fn axis_range(device: &Device, axis: AbsoluteAxisCode, name: &str) -> io::Result<(AxisRange, i32)> {
+    let info = device
+        .get_absinfo()?
+        .find_map(|(code, info)| (code == axis).then_some(info))
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("touch device has no {name} axis"),
+            )
+        })?;
+    if info.maximum() <= info.minimum() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("touch device has an invalid {name} axis range"),
+        ));
+    }
+
+    Ok((
+        AxisRange {
+            minimum: info.minimum(),
+            maximum: info.maximum(),
+        },
+        info.value(),
+    ))
+}
+
+fn map_axis(value: i32, range: AxisRange, extent: u32) -> u32 {
+    let span = (i64::from(range.maximum) - i64::from(range.minimum)) as u64;
+    let offset =
+        (i64::from(value.clamp(range.minimum, range.maximum)) - i64::from(range.minimum)) as u64;
+    let pixel = offset * u64::from(extent - 1) / span;
+    pixel as u32
+}
