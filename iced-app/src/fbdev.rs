@@ -31,7 +31,7 @@ struct FbVarScreeninfo {
     _remaining_fields: [u8; 132],
 }
 
-struct Panel {
+pub struct Panel {
     _device: File,
     pixels: NonNull<u32>,
     bytes: usize,
@@ -40,7 +40,7 @@ struct Panel {
 }
 
 impl Panel {
-    fn open() -> io::Result<Self> {
+    pub fn open() -> io::Result<Self> {
         let device = OpenOptions::new()
             .read(true)
             .write(true)
@@ -134,8 +134,14 @@ impl Drop for Panel {
 
 pub fn write(app: &App) -> io::Result<()> {
     let mut panel = Panel::open()?;
-    let rgba = preview::render_rgba(app, panel.size(), 1.0, Color::BLACK);
-    panel.blit_rgba(&rgba)
+    panel.render(app)
+}
+
+impl Panel {
+    pub fn render(&mut self, app: &App) -> io::Result<()> {
+        let rgba = preview::render_rgba(app, self.size(), 1.0, Color::BLACK);
+        self.blit_rgba(&rgba)
+    }
 }
 
 fn query_screen_resolution(device: &File) -> (u32, u32) {

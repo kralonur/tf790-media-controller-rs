@@ -12,13 +12,31 @@ use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm>";
+const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
 const DEMO_POSITION_US: i64 = 42_000_000;
 const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
+
+enum RenderTarget {
+    Ppm(std::path::PathBuf),
+    #[cfg(target_os = "linux")]
+    Framebuffer(fbdev::Panel),
+}
+
+impl RenderTarget {
+    fn render(&mut self, app: &App) -> Result<(), IoError> {
+        match self {
+            Self::Ppm(path) => {
+                preview::write_ppm(app, path).map_err(|error| IoError::other(error.to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(panel) => panel.render(app),
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -59,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            render_connected_state(output, false)
+            render_connected_state(RenderTarget::Ppm(output.into()), false)
         }
         Some("--watch") => {
             let Some(output) = args.next() else {
@@ -68,7 +86,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            render_connected_state(output, true)
+            render_connected_state(RenderTarget::Ppm(output.into()), true)
+        }
+        #[cfg(target_os = "linux")]
+        Some("--watch-fbdev") => {
+            if args.next().is_some() {
+                return Err(USAGE.into());
+            }
+            let mut panel = fbdev::Panel::open()?;
+            panel.render(&App::from_snapshot(fixture_snapshot("empty")?))?;
+            render_connected_state(RenderTarget::Framebuffer(panel), true)
         }
         _ => Err(USAGE.into()),
     }
@@ -107,28 +134,24 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
     }
 }
 
-fn render_connected_state(
-    output: std::ffi::OsString,
-    watch_updates: bool,
-) -> Result<(), Box<dyn Error>> {
+fn render_connected_state(target: RenderTarget, watch_updates: bool) -> Result<(), Box<dyn Error>> {
     let config = ConnectionConfig::from_env(ARTWORK_SIZE, ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime
-        .block_on(render_connection(config, output, watch_updates))
+        .block_on(render_connection(config, target, watch_updates))
         .map_err(IoError::other)?;
     Ok(())
 }
 
 async fn render_connection(
     config: ConnectionConfig,
-    output: std::ffi::OsString,
+    mut target: RenderTarget,
     watch_updates: bool,
 ) -> ClientResult<()> {
     let mut client = MediaClient::connect(config).await?;
     let mut artwork_receiver = client.artwork_receiver();
-    let output = std::path::PathBuf::from(output);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = None;
@@ -143,8 +166,7 @@ async fn render_connection(
                     if let Some(frame) = &current_artwork {
                         app.apply_artwork(frame.clone());
                     }
-                    preview::write_ppm(&app, &output)
-                        .map_err(|error| IoError::other(error.to_string()))?;
+                    target.render(&app)?;
                     current_app = Some(app);
                     rendered_state = true;
                     if !watch_updates {
@@ -167,8 +189,7 @@ async fn render_connection(
                 if let Some(app) = current_app.as_mut()
                     && app.apply_artwork(frame)
                 {
-                    preview::write_ppm(app, &output)
-                        .map_err(|error| IoError::other(error.to_string()))?;
+                    target.render(app)?;
                 }
             },
             line = input.next_line(), if input_open => match line? {
