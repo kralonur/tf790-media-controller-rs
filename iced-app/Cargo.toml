@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced_renderer = { workspace = true, features = ["tiny-skia", "fira-sans", "x11"] }
+iced_renderer = { workspace = true, features = ["tiny-skia", "fira-sans", "x11", "image"] }
 iced_runtime = { workspace = true }
-iced_widget = { workspace = true }
+iced_widget = { workspace = true, features = ["image"] }
 media-client = { path = "../media-client" }
 media-model = { path = "../media-model" }
 media-protocol = { path = "../media-protocol" }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message};
-use media_client::{ClientResult, ConnectionConfig, MediaClient};
+use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaClient};
 use media_protocol::{PlayerSnapshot, ServerMessage, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -110,17 +110,22 @@ async fn render_connection(
     watch_updates: bool,
 ) -> ClientResult<()> {
     let mut client = MediaClient::connect(config).await?;
+    let mut artwork_receiver = client.artwork_receiver();
     let output = std::path::PathBuf::from(output);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = None;
+    let mut current_artwork: Option<ArtworkFrame> = None;
     let mut rendered_state = false;
 
     loop {
         tokio::select! {
             incoming = client.receive_message() => match incoming? {
                 Some(ServerMessage::State(snapshot)) => {
-                    let app = App::from_snapshot(*snapshot);
+                    let mut app = App::from_snapshot(*snapshot);
+                    if let Some(frame) = &current_artwork {
+                        app.apply_artwork(frame.clone());
+                    }
                     preview::write_ppm(&app, &output)
                         .map_err(|error| IoError::other(error.to_string()))?;
                     current_app = Some(app);
@@ -137,6 +142,16 @@ async fn render_connection(
                         "connection closed before receiving state",
                     )
                     .into());
+                }
+            },
+            artwork = artwork_receiver.receive_next() => {
+                let frame = artwork?;
+                current_artwork = Some(frame.clone());
+                if let Some(app) = current_app.as_mut()
+                    && app.apply_artwork(frame)
+                {
+                    preview::write_ppm(app, &output)
+                        .map_err(|error| IoError::other(error.to_string()))?;
                 }
             },
             line = input.next_line(), if input_open => match line? {

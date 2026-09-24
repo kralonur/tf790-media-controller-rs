@@ -2,7 +2,11 @@ use std::time::Duration;
 
 use iced_renderer::Renderer;
 use iced_runtime::core::{Alignment, Color, Element, Font, Length};
-use iced_widget::{Button, Column, Container, Row, Slider, Text, Theme};
+use iced_widget::{
+    Button, Column, Container, Row, Slider, Text, Theme,
+    image::{Handle, Image},
+};
+use media_client::ArtworkFrame;
 use media_model::{MediaState, PlaybackStatus, Track};
 use media_protocol::{ClientCommand, StateSnapshot};
 
@@ -29,6 +33,8 @@ pub struct App {
     state: MediaState,
     player_id: Option<String>,
     track_id: Option<String>,
+    artwork_key: Option<String>,
+    artwork: Option<Handle>,
 }
 
 impl App {
@@ -37,34 +43,52 @@ impl App {
             state,
             player_id: None,
             track_id: None,
+            artwork_key: None,
+            artwork: None,
         }
     }
 
     pub fn from_snapshot(snapshot: StateSnapshot) -> Self {
-        let (current_track, playback_status, position, player_id, track_id) = match snapshot.player
-        {
-            Some(player) => {
-                let player_id = player.id;
-                let track_id = player.track_id;
-                let status = match player.status.as_str() {
-                    "Playing" => PlaybackStatus::Playing,
-                    "Paused" => PlaybackStatus::Paused,
-                    _ => PlaybackStatus::Stopped,
-                };
-                let track = Track {
-                    title: player.title,
-                    artist: player.artist,
-                    album: player.album,
-                    duration: duration_from_microseconds(player.duration_us),
-                    can_seek: player.can_seek,
-                    can_previous: player.can_previous,
-                    can_next: player.can_next,
-                };
-                let position = duration_from_microseconds(player.position_us).unwrap_or_default();
-                (Some(track), status, position, Some(player_id), track_id)
-            }
-            None => (None, PlaybackStatus::Stopped, Duration::ZERO, None, None),
-        };
+        let (current_track, playback_status, position, player_id, track_id, artwork_key) =
+            match snapshot.player {
+                Some(player) => {
+                    let player_id = player.id;
+                    let track_id = player.track_id;
+                    let artwork_key = player.art_url;
+                    let status = match player.status.as_str() {
+                        "Playing" => PlaybackStatus::Playing,
+                        "Paused" => PlaybackStatus::Paused,
+                        _ => PlaybackStatus::Stopped,
+                    };
+                    let track = Track {
+                        title: player.title,
+                        artist: player.artist,
+                        album: player.album,
+                        duration: duration_from_microseconds(player.duration_us),
+                        can_seek: player.can_seek,
+                        can_previous: player.can_previous,
+                        can_next: player.can_next,
+                    };
+                    let position =
+                        duration_from_microseconds(player.position_us).unwrap_or_default();
+                    (
+                        Some(track),
+                        status,
+                        position,
+                        Some(player_id),
+                        track_id,
+                        artwork_key,
+                    )
+                }
+                None => (
+                    None,
+                    PlaybackStatus::Stopped,
+                    Duration::ZERO,
+                    None,
+                    None,
+                    None,
+                ),
+            };
 
         Self {
             state: MediaState {
@@ -76,7 +100,17 @@ impl App {
             },
             player_id,
             track_id,
+            artwork_key,
+            artwork: None,
         }
+    }
+
+    pub fn apply_artwork(&mut self, frame: ArtworkFrame) -> bool {
+        if self.artwork_key.as_deref() != Some(frame.key.as_str()) {
+            return false;
+        }
+        self.artwork = Some(Handle::from_bytes(frame.bytes));
+        true
     }
 
     pub fn command_for(&self, message: Message) -> Option<ClientCommand> {
@@ -164,8 +198,12 @@ impl App {
             .push(Container::new("").width(Length::Fill))
             .push(secondary("LOCAL PREVIEW", 18));
 
-        let artwork = card(
-            Column::new()
+        let artwork_content: Element<'_, Message, Theme, Renderer> = match &self.artwork {
+            Some(handle) => Image::new(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => Column::new()
                 .spacing(16)
                 .align_x(Alignment::Center)
                 .push(secondary("NO ARTWORK", 20))
@@ -174,13 +212,15 @@ impl App {
                         .center_x(Length::Fill)
                         .height(Length::Fixed(180.0)),
                 )
-                .push(secondary("MEDIA / REMOTE", 21)),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .padding(25)
-        .width(Length::Fixed(ARTWORK_WIDTH))
-        .height(Length::Fixed(ARTWORK_HEIGHT));
+                .push(secondary("MEDIA / REMOTE", 21))
+                .into(),
+        };
+        let artwork = card(artwork_content)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(25)
+            .width(Length::Fixed(ARTWORK_WIDTH))
+            .height(Length::Fixed(ARTWORK_HEIGHT));
 
         let progress = Row::new()
             .spacing(14)
