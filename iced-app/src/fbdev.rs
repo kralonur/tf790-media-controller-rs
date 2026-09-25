@@ -26,10 +26,10 @@ const FRAMEBUFFER_DEVICE: &str = "/dev/fb0";
 // The TF790 framebuffer exposes two 32-bit panel buffers in its shared-memory window.
 const FRAMEBUFFER_BUFFER_COUNT: usize = 2;
 // FBIOGET_VSCREENINFO from the Linux framebuffer UAPI.
-const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
 // LCD brightness ioctl command IDs from the Allwinner display-engine UAPI.
-const DISP_LCD_SET_BRIGHTNESS: libc::c_ulong = 0x102;
-const DISP_LCD_GET_BRIGHTNESS: libc::c_ulong = 0x103;
+const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
+const DISP_LCD_GET_BRIGHTNESS: libc::Ioctl = 0x103;
 
 #[repr(C)]
 struct FbVarScreeninfo {
