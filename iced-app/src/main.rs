@@ -183,6 +183,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
+            if cover.is_some() && mode == "empty" {
+                return Err(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "cover artwork requires a player preview",
+                )
+                .into());
+            }
             let mut app = App::from_snapshot(snapshot);
             if let Some(cover) = cover {
                 let artwork = ArtworkFrame {
