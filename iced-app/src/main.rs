@@ -136,6 +136,22 @@ fn position_interval() -> Result<Duration, IoError> {
 }
 
 impl RenderTarget {
+    fn brightness_percent(&self) -> Option<u32> {
+        match self {
+            Self::Ppm(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(panel) => panel.brightness_percent(),
+        }
+    }
+
+    fn set_brightness_percent(&mut self, percent: u32) -> Result<(), IoError> {
+        match self {
+            Self::Ppm(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(panel) => panel.set_brightness_percent(percent),
+        }
+    }
+
     fn render(&mut self, app: &App, cursor: mouse::Cursor) -> Result<(), IoError> {
         match self {
             Self::Ppm(path) => {
@@ -170,6 +186,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "offline" => app.set_connected(false),
                 "settings" => {
                     app.set_transports(TransportMode::Wifi, [true, true]);
+                    app.set_brightness(Some(70));
                     app.apply_local_message(Message::ToggleSettings);
                 }
                 _ => {}
@@ -273,6 +290,7 @@ fn render_connected_state(
     let interval = position_interval()?;
     let mut initial_app = App::from_snapshot(fixture_snapshot("empty")?);
     initial_app.set_transports(endpoints.selected, endpoints.available());
+    initial_app.set_brightness(target.brightness_percent());
     initial_app.set_connected(false);
     target.render(&initial_app, mouse::Cursor::Unavailable)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -422,6 +440,12 @@ async fn render_connection(
                                         app.apply_local_message(message);
                                     }
                                     continue;
+                                }
+                                if let Message::BrightnessChanged(percent) = message {
+                                    if !app.brightness_available() {
+                                        continue;
+                                    }
+                                    target.set_brightness_percent(percent)?;
                                 }
                                 let command = match message {
                                     Message::SeekChanged(_) | Message::VolumeChanged(_) => None,

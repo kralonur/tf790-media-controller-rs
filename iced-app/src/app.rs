@@ -18,8 +18,12 @@ const PRIMARY_BUTTON_SIZE: f32 = 88.0;
 const SECONDARY_BUTTON_SIZE: f32 = 72.0;
 // The seek slider uses one step per percentage point.
 const PROGRESS_STEPS: u32 = 100;
+// The target brightness control clamps the panel to a visible minimum of five percent.
+pub const MIN_BRIGHTNESS_PERCENT: u32 = 5;
 // Keep the settings sheet below the header so it cannot cover the volume controls.
 const SETTINGS_TOP_OFFSET: f32 = 104.0;
+// The 280-point card fits the 156-point transport row plus horizontal padding.
+const SETTINGS_CARD_WIDTH: f32 = 280.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
@@ -49,6 +53,7 @@ pub enum Message {
     SelectNextPlayer,
     ToggleSettings,
     SelectTransport(TransportMode),
+    BrightnessChanged(u32),
 }
 
 pub struct App {
@@ -59,6 +64,8 @@ pub struct App {
     settings_open: bool,
     transport: TransportMode,
     available_transports: [bool; 2],
+    brightness_percent: u32,
+    brightness_available: bool,
     player_id: Option<String>,
     track_id: Option<String>,
     artwork_key: Option<String>,
@@ -75,6 +82,8 @@ impl App {
             settings_open: false,
             transport: TransportMode::Wifi,
             available_transports: [false; 2],
+            brightness_percent: 100,
+            brightness_available: false,
             player_id: None,
             track_id: None,
             artwork_key: None,
@@ -138,6 +147,8 @@ impl App {
             settings_open: false,
             transport: TransportMode::Wifi,
             available_transports: [false; 2],
+            brightness_percent: 100,
+            brightness_available: false,
             player_id,
             track_id,
             artwork_key,
@@ -174,6 +185,8 @@ impl App {
         updated.settings_open = self.settings_open;
         updated.transport = self.transport;
         updated.available_transports = self.available_transports;
+        updated.brightness_percent = self.brightness_percent;
+        updated.brightness_available = self.brightness_available;
         if updated.artwork_key == self.artwork_key {
             updated.artwork = self.artwork.clone();
         }
@@ -182,6 +195,17 @@ impl App {
 
     pub fn selected_transport(&self) -> TransportMode {
         self.transport
+    }
+
+    pub fn set_brightness(&mut self, brightness_percent: Option<u32>) {
+        self.brightness_available = brightness_percent.is_some();
+        if let Some(percent) = brightness_percent {
+            self.brightness_percent = percent.clamp(MIN_BRIGHTNESS_PERCENT, 100);
+        }
+    }
+
+    pub fn brightness_available(&self) -> bool {
+        self.brightness_available
     }
 
     pub fn is_playing(&self) -> bool {
@@ -241,7 +265,9 @@ impl App {
                     id: self.players[(index + 1) % self.players.len()].clone(),
                 })
             }
-            Message::ToggleSettings | Message::SelectTransport(_) => None,
+            Message::ToggleSettings
+            | Message::SelectTransport(_)
+            | Message::BrightnessChanged(_) => None,
             Message::Previous => {
                 let track = self.state.current_track.as_ref()?;
                 if !track.can_previous {
@@ -320,6 +346,9 @@ impl App {
             }
             Message::ToggleSettings => self.settings_open = !self.settings_open,
             Message::SelectTransport(transport) => self.transport = transport,
+            Message::BrightnessChanged(percent) => {
+                self.brightness_percent = percent.clamp(MIN_BRIGHTNESS_PERCENT, 100);
+            }
             Message::Previous
             | Message::Next
             | Message::SeekReleased
@@ -520,6 +549,23 @@ impl App {
         .style(|_| iced_widget::container::Style::default().background(color(12, 20, 29)));
 
         if self.settings_open {
+            let brightness = Row::new()
+                .align_y(Alignment::Center)
+                .push(secondary("DISPLAY BRIGHTNESS", 16).width(Length::Fill))
+                .push(label(
+                    format!("{}%", self.brightness_percent),
+                    18,
+                    color(164, 230, 199),
+                ));
+            let brightness_available = self.brightness_available;
+            let brightness_slider = Slider::new(
+                MIN_BRIGHTNESS_PERCENT..=100,
+                self.brightness_percent,
+                Message::BrightnessChanged,
+            )
+            .style(move |_, _| slider_appearance(brightness_available))
+            .width(Length::Fill)
+            .height(32);
             let transport_row = Row::new()
                 .spacing(12)
                 .align_y(Alignment::Center)
@@ -539,10 +585,13 @@ impl App {
                 Column::new()
                     .spacing(12)
                     .push(label("SETTINGS", 22, color(164, 230, 199)))
+                    .push(brightness)
+                    .push(brightness_slider)
                     .push(secondary("CONNECTION", 16))
                     .push(transport_row),
             )
-            .padding(18);
+            .padding(18)
+            .width(Length::Fixed(SETTINGS_CARD_WIDTH));
             let overlay = Container::new(settings)
                 .width(Length::Fill)
                 .height(Length::Fill)

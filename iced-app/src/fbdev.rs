@@ -5,6 +5,7 @@ use std::{
     ptr::NonNull,
 };
 
+use iced_fbdev_experiment::app::MIN_BRIGHTNESS_PERCENT;
 use iced_renderer::Renderer;
 use iced_runtime::{
     core::{
@@ -26,6 +27,9 @@ const FRAMEBUFFER_DEVICE: &str = "/dev/fb0";
 const FRAMEBUFFER_BUFFER_COUNT: usize = 2;
 // FBIOGET_VSCREENINFO from the Linux framebuffer UAPI.
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+// LCD brightness ioctl command IDs from the Allwinner display-engine UAPI.
+const DISP_LCD_SET_BRIGHTNESS: libc::c_ulong = 0x102;
+const DISP_LCD_GET_BRIGHTNESS: libc::c_ulong = 0x103;
 
 #[repr(C)]
 struct FbVarScreeninfo {
@@ -47,6 +51,7 @@ pub struct Panel {
     height: u32,
     renderer: Renderer,
     cache: user_interface::Cache,
+    brightness: Option<DisplayBrightness>,
 }
 
 impl Panel {
@@ -100,11 +105,25 @@ impl Panel {
             height,
             renderer: Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
             cache: user_interface::Cache::new(),
+            brightness: DisplayBrightness::open().ok(),
         })
     }
 
     pub fn size(&self) -> Size<u32> {
         Size::new(self.width, self.height)
+    }
+
+    pub fn brightness_percent(&self) -> Option<u32> {
+        self.brightness
+            .as_ref()
+            .map(|brightness| brightness_percent_from_raw(brightness.original_raw))
+    }
+
+    pub fn set_brightness_percent(&self, percent: u32) -> io::Result<()> {
+        if let Some(brightness) = &self.brightness {
+            brightness.set_percent(percent.clamp(MIN_BRIGHTNESS_PERCENT, 100))?;
+        }
+        Ok(())
     }
 
     fn layout_size(&self) -> Size<f32> {
@@ -190,6 +209,85 @@ impl Panel {
         let rgba = self.renderer.screenshot(self.size(), 1.0, Color::BLACK);
         self.blit_rgba(&rgba)
     }
+}
+
+struct DisplayBrightness {
+    device: File,
+    original_raw: u32,
+}
+
+impl DisplayBrightness {
+    fn open() -> io::Result<Self> {
+        let device = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/disp")?;
+        let original_raw = get_brightness_raw(&device)?;
+        Ok(Self {
+            device,
+            original_raw,
+        })
+    }
+
+    fn set_percent(&self, percent: u32) -> io::Result<()> {
+        set_brightness_raw(&self.device, brightness_raw_from_percent(percent))
+    }
+}
+
+impl Drop for DisplayBrightness {
+    fn drop(&mut self) {
+        let _ = set_brightness_raw(&self.device, self.original_raw);
+    }
+}
+
+fn get_brightness_raw(device: &File) -> io::Result<u32> {
+    let mut args = [0 as libc::c_ulong; 4];
+    // SAFETY: the display ioctl accepts a four-word argument array, matching the device UAPI.
+    let result = unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            DISP_LCD_GET_BRIGHTNESS,
+            args.as_mut_ptr(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u32::try_from(result)
+        .ok()
+        .filter(|value| *value <= 255)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid LCD brightness"))
+}
+
+fn set_brightness_raw(device: &File, raw: u32) -> io::Result<()> {
+    if raw > 255 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LCD brightness must be between 0 and 255",
+        ));
+    }
+    let mut args = [0 as libc::c_ulong; 4];
+    args[1] = libc::c_ulong::from(raw);
+    // SAFETY: the display ioctl reads the four-word argument array per the device UAPI.
+    let result = unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            DISP_LCD_SET_BRIGHTNESS,
+            args.as_mut_ptr(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn brightness_raw_from_percent(percent: u32) -> u32 {
+    (percent.min(100) * 255 + 50) / 100
+}
+
+fn brightness_percent_from_raw(raw: u32) -> u32 {
+    ((raw.min(255) * 100 + 127) / 255).clamp(MIN_BRIGHTNESS_PERCENT, 100)
 }
 
 fn query_screen_resolution(device: &File) -> (u32, u32) {
