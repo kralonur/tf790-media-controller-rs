@@ -7,7 +7,7 @@ mod preview;
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message, TransportMode};
@@ -472,10 +472,11 @@ async fn render_connection(
                 None => touch_events = None,
             },
             _ = position_updates.tick() => {
-                if let Some(app) = current_app.as_ref()
-                    && app.is_playing()
-                {
-                    target.render(app, cursor)?;
+                if let Some(app) = current_app.as_mut() {
+                    let expired = app.expire_pending(Instant::now());
+                    if app.is_playing() || expired {
+                        target.render(app, cursor)?;
+                    }
                 }
             },
             line = input.next_line(), if input_open => match line? {

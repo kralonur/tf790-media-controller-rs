@@ -24,6 +24,10 @@ pub const MIN_BRIGHTNESS_PERCENT: u32 = 5;
 const SETTINGS_TOP_OFFSET: f32 = 104.0;
 // The 280-point card fits the 156-point transport row plus horizontal padding.
 const SETTINGS_CARD_WIDTH: f32 = 280.0;
+// Pending seek and volume commands follow the target client's three-second acknowledgement window.
+const PENDING_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+// Position updates within 1.5 seconds count as acknowledged to tolerate network timing jitter.
+const SEEK_ACK_TOLERANCE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
@@ -56,10 +60,35 @@ pub enum Message {
     BrightnessChanged(u32),
 }
 
+#[derive(Clone, Copy)]
+struct PositionAnchor {
+    position: Duration,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct PendingSeek {
+    position: Duration,
+    track_id: String,
+    at: Instant,
+    previous_anchor: PositionAnchor,
+}
+
+#[derive(Clone, Copy)]
+struct PendingVolume {
+    percent: u32,
+    at: Instant,
+}
+
 pub struct App {
     state: MediaState,
     connected: bool,
-    position_anchor: Instant,
+    position_anchor: PositionAnchor,
+    seek_draft: Option<u32>,
+    seek_draft_previous_anchor: Option<PositionAnchor>,
+    seek_pending: Option<PendingSeek>,
+    volume_draft: Option<u32>,
+    volume_pending: Option<PendingVolume>,
     players: Vec<String>,
     settings_open: bool,
     transport: TransportMode,
@@ -74,10 +103,19 @@ pub struct App {
 
 impl App {
     pub fn new(state: MediaState) -> Self {
+        let position_anchor = PositionAnchor {
+            position: state.position,
+            at: Instant::now(),
+        };
         Self {
             state,
             connected: true,
-            position_anchor: Instant::now(),
+            position_anchor,
+            seek_draft: None,
+            seek_draft_previous_anchor: None,
+            seek_pending: None,
+            volume_draft: None,
+            volume_pending: None,
             players: Vec::new(),
             settings_open: false,
             transport: TransportMode::Wifi,
@@ -133,6 +171,10 @@ impl App {
                 ),
             };
 
+        let position_anchor = PositionAnchor {
+            position,
+            at: Instant::now(),
+        };
         Self {
             state: MediaState {
                 current_track,
@@ -142,7 +184,12 @@ impl App {
                 muted: snapshot.muted,
             },
             connected: true,
-            position_anchor: Instant::now(),
+            position_anchor,
+            seek_draft: None,
+            seek_draft_previous_anchor: None,
+            seek_pending: None,
+            volume_draft: None,
+            volume_pending: None,
             players: snapshot.players,
             settings_open: false,
             transport: TransportMode::Wifi,
@@ -176,21 +223,112 @@ impl App {
         self.track_id = None;
         self.artwork_key = None;
         self.artwork = None;
-        self.position_anchor = Instant::now();
+        self.position_anchor = PositionAnchor {
+            position: Duration::ZERO,
+            at: Instant::now(),
+        };
+        self.seek_draft = None;
+        self.seek_draft_previous_anchor = None;
+        self.seek_pending = None;
+        self.volume_draft = None;
+        self.volume_pending = None;
     }
 
     pub fn apply_snapshot(&mut self, snapshot: StateSnapshot) {
+        let now = Instant::now();
+        let position_sync = snapshot.position_sync;
+        let server_position_available = snapshot
+            .player
+            .as_ref()
+            .and_then(|player| player.position_us)
+            .is_some();
         let mut updated = Self::from_snapshot(snapshot);
+        let context_changed = self.player_id != updated.player_id
+            || self.track_id != updated.track_id
+            || self.state.playback_status != updated.state.playback_status;
+        let local_position = self.position_at(now);
+
         updated.connected = self.connected;
         updated.settings_open = self.settings_open;
         updated.transport = self.transport;
         updated.available_transports = self.available_transports;
         updated.brightness_percent = self.brightness_percent;
         updated.brightness_available = self.brightness_available;
+
+        if context_changed {
+            if !server_position_available {
+                updated.state.position = Duration::ZERO;
+                updated.position_anchor = PositionAnchor {
+                    position: Duration::ZERO,
+                    at: now,
+                };
+            }
+        } else if let Some(pending) = &self.seek_pending {
+            let expected = if updated.state.playback_status == PlaybackStatus::Playing {
+                pending
+                    .position
+                    .saturating_add(now.duration_since(pending.at))
+            } else {
+                pending.position
+            };
+            let acknowledged = updated.track_id.as_deref() != Some(pending.track_id.as_str())
+                || (server_position_available
+                    && duration_difference(updated.state.position, expected) <= SEEK_ACK_TOLERANCE);
+            if acknowledged {
+                updated.seek_pending = None;
+            } else {
+                updated.seek_pending = self.seek_pending.clone();
+                updated.position_anchor = self.position_anchor;
+            }
+        } else if let Some(draft) = self.seek_draft {
+            updated.seek_draft = Some(draft);
+            updated.seek_draft_previous_anchor = self.seek_draft_previous_anchor;
+            updated.state.position = self.state.position;
+            updated.position_anchor = self.position_anchor;
+        } else if !server_position_available
+            || (!position_sync
+                && duration_difference(updated.state.position, local_position)
+                    <= SEEK_ACK_TOLERANCE)
+        {
+            updated.state.position = local_position;
+            updated.position_anchor = PositionAnchor {
+                position: local_position,
+                at: now,
+            };
+        }
+
+        updated.volume_draft = self.volume_draft;
+        updated.volume_pending = self.volume_pending.filter(|pending| {
+            now.duration_since(pending.at) < PENDING_COMMAND_TIMEOUT
+                && updated.state.volume_percent.abs_diff(pending.percent) > 1
+        });
         if updated.artwork_key == self.artwork_key {
             updated.artwork = self.artwork.clone();
         }
         *self = updated;
+    }
+
+    pub fn expire_pending(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self
+            .seek_pending
+            .as_ref()
+            .is_some_and(|pending| now.duration_since(pending.at) >= PENDING_COMMAND_TIMEOUT)
+        {
+            if let Some(pending) = self.seek_pending.take() {
+                self.position_anchor = pending.previous_anchor;
+                self.state.position = pending.previous_anchor.position;
+            }
+            changed = true;
+        }
+        if self
+            .volume_pending
+            .is_some_and(|pending| now.duration_since(pending.at) >= PENDING_COMMAND_TIMEOUT)
+        {
+            self.volume_pending = None;
+            changed = true;
+        }
+        changed
     }
 
     pub fn selected_transport(&self) -> TransportMode {
@@ -213,12 +351,19 @@ impl App {
     }
 
     fn position_at(&self, now: Instant) -> Duration {
+        let anchor = self
+            .seek_pending
+            .as_ref()
+            .map_or(self.position_anchor, |pending| PositionAnchor {
+                position: pending.position,
+                at: pending.at,
+            });
         let position = if self.state.playback_status == PlaybackStatus::Playing {
-            self.state
+            anchor
                 .position
-                .saturating_add(now.duration_since(self.position_anchor))
+                .saturating_add(now.duration_since(anchor.at))
         } else {
-            self.state.position
+            anchor.position
         };
         self.state
             .current_track
@@ -226,6 +371,13 @@ impl App {
             .and_then(|track| track.duration)
             .map(|duration| position.min(duration))
             .unwrap_or(position)
+    }
+
+    fn volume_percent(&self) -> u32 {
+        self.volume_draft
+            .or_else(|| self.volume_pending.map(|pending| pending.percent))
+            .unwrap_or(self.state.volume_percent)
+            .min(100)
     }
 
     pub fn apply_artwork(&mut self, frame: ArtworkFrame) -> bool {
@@ -246,7 +398,10 @@ impl App {
                 percent: percent.min(100),
             }),
             Message::VolumeReleased => Some(ClientCommand::Volume {
-                percent: self.state.volume_percent.min(100),
+                percent: self
+                    .volume_draft
+                    .unwrap_or(self.state.volume_percent)
+                    .min(100),
             }),
             Message::ToggleMute => Some(ClientCommand::Mute {
                 muted: !self.state.muted,
@@ -291,10 +446,10 @@ impl App {
             }
             Message::SeekReleased => {
                 let duration = self.state.current_track.as_ref()?.duration?;
-                self.command_for(Message::SeekChanged(progress_value(
-                    self.position_at(Instant::now()),
-                    Some(duration),
-                )))
+                let value = self.seek_draft.unwrap_or_else(|| {
+                    progress_value(self.position_at(Instant::now()), Some(duration))
+                });
+                self.command_for(Message::SeekChanged(value))
             }
             Message::SeekChanged(value) => {
                 let track = self.state.current_track.as_ref()?;
@@ -320,25 +475,73 @@ impl App {
     pub fn apply_local_message(&mut self, message: Message) {
         match message {
             Message::SeekChanged(value) => {
+                let value = value.min(PROGRESS_STEPS);
                 if let Some(track) = self.state.current_track.as_ref()
                     && track.can_seek
                     && let Some(duration) = track.duration.filter(|duration| !duration.is_zero())
                 {
-                    self.state.position = duration
-                        .mul_f64(f64::from(value.min(PROGRESS_STEPS)) / f64::from(PROGRESS_STEPS));
-                    self.position_anchor = Instant::now();
+                    if let Some(pending) = self.seek_pending.take() {
+                        self.position_anchor = pending.previous_anchor;
+                    }
+                    if self.seek_draft.is_none() {
+                        self.seek_draft_previous_anchor = Some(self.position_anchor);
+                    }
+                    let position = duration.mul_f64(f64::from(value) / f64::from(PROGRESS_STEPS));
+                    let now = Instant::now();
+                    self.seek_draft = Some(value);
+                    self.state.position = position;
+                    self.position_anchor = PositionAnchor { position, at: now };
+                }
+            }
+            Message::SeekReleased => {
+                if let Some(value) = self.seek_draft.take() {
+                    let previous_anchor = self
+                        .seek_draft_previous_anchor
+                        .take()
+                        .unwrap_or(self.position_anchor);
+                    if let (Some(track), Some(track_id)) =
+                        (self.state.current_track.as_ref(), self.track_id.as_ref())
+                        && let Some(duration) =
+                            track.duration.filter(|duration| !duration.is_zero())
+                    {
+                        let position =
+                            duration.mul_f64(f64::from(value) / f64::from(PROGRESS_STEPS));
+                        let now = Instant::now();
+                        self.state.position = position;
+                        self.position_anchor = PositionAnchor { position, at: now };
+                        self.seek_pending = Some(PendingSeek {
+                            position,
+                            track_id: track_id.clone(),
+                            at: now,
+                            previous_anchor,
+                        });
+                    }
                 }
             }
             Message::VolumeChanged(value) => {
-                self.state.volume_percent = value.min(100);
+                self.volume_draft = Some(value.min(100));
+                self.volume_pending = None;
+            }
+            Message::VolumeReleased => {
+                if let Some(percent) = self.volume_draft.take() {
+                    self.volume_pending = Some(PendingVolume {
+                        percent,
+                        at: Instant::now(),
+                    });
+                }
             }
             Message::ToggleMute => {
                 self.state.muted = !self.state.muted;
             }
             Message::PlayPause => {
                 let now = Instant::now();
-                self.state.position = self.position_at(now);
-                self.position_anchor = now;
+                let position = self.position_at(now);
+                self.state.position = position;
+                self.position_anchor = PositionAnchor { position, at: now };
+                if let Some(pending) = self.seek_pending.as_mut() {
+                    pending.position = position;
+                    pending.at = now;
+                }
                 self.state.playback_status = match self.state.playback_status {
                     PlaybackStatus::Playing => PlaybackStatus::Paused,
                     PlaybackStatus::Paused | PlaybackStatus::Stopped => PlaybackStatus::Playing,
@@ -349,11 +552,7 @@ impl App {
             Message::BrightnessChanged(percent) => {
                 self.brightness_percent = percent.clamp(MIN_BRIGHTNESS_PERCENT, 100);
             }
-            Message::Previous
-            | Message::Next
-            | Message::SeekReleased
-            | Message::VolumeReleased
-            | Message::SelectNextPlayer => {}
+            Message::Previous | Message::Next | Message::SelectNextPlayer => {}
         }
     }
 
@@ -379,9 +578,12 @@ impl App {
         let position = self.position_at(Instant::now());
         let seek_enabled = self.connected
             && track.is_some_and(|track| track.can_seek)
+            && self.track_id.is_some()
             && duration.is_some_and(|duration| !duration.is_zero());
-        let progress_value = progress_value(position, duration);
-        let volume = self.state.volume_percent.min(100);
+        let progress_value = self
+            .seek_draft
+            .unwrap_or_else(|| progress_value(position, duration));
+        let volume = self.volume_percent();
         let volume_enabled = self.connected;
 
         let player_name = self
@@ -712,6 +914,10 @@ fn slider_appearance(enabled: bool) -> iced_widget::slider::Style {
             border_color: Color::TRANSPARENT,
         },
     }
+}
+
+fn duration_difference(left: Duration, right: Duration) -> Duration {
+    left.abs_diff(right)
 }
 
 fn progress_value(position: Duration, duration: Option<Duration>) -> u32 {
