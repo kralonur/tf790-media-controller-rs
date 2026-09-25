@@ -17,9 +17,9 @@ use iced_widget::Theme;
 
 use iced_fbdev_experiment::app::App;
 
-// Use a 16:9 logical canvas for preview and framebuffer rendering.
-pub(super) const SCREEN_WIDTH: u32 = 1280;
-pub(super) const SCREEN_HEIGHT: u32 = 720;
+// Match the TF790 panel's native aspect ratio in local UI previews.
+pub(super) const SCREEN_WIDTH: u32 = 1600;
+pub(super) const SCREEN_HEIGHT: u32 = 600;
 
 pub fn write_ppm(app: &App, path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
     let size = Size::new(SCREEN_WIDTH, SCREEN_HEIGHT);

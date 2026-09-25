@@ -15,7 +15,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
 
 mod session;
 
@@ -33,6 +33,10 @@ const CERTIFICATE_SHA256_ENV: &str = "TF790_QUIC_CERT_SHA256";
 const LEGACY_HOST_ENV: &str = "MEDIA_HOST";
 const LEGACY_TOKEN_ENV: &str = "MEDIA_TOKEN";
 const LEGACY_CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
+// The target protocol uses a small JSON metadata line before each artwork payload.
+const MAX_ARTWORK_HEADER_BYTES: usize = 4096;
+// Bound decoded artwork transfer size to the target host's two-megabyte limit.
+const MAX_ARTWORK_BYTES: usize = 2_000_000;
 
 #[derive(Clone)]
 pub struct ConnectionConfig {
@@ -149,26 +153,66 @@ impl ArtworkReceiver {
     pub async fn receive_next(&mut self) -> ClientResult<ArtworkFrame> {
         let stream = self.connection.accept_uni().await?;
         let mut reader = BufReader::new(stream);
-        let mut header_line = String::new();
-        if reader.read_line(&mut header_line).await? == 0 {
-            return Err(
-                IoError::new(ErrorKind::UnexpectedEof, "artwork stream has no header").into(),
-            );
-        }
-
-        let ArtworkHeader::Artwork { key, length } = serde_json::from_str(&header_line)?;
+        let header_line = read_bounded_line(&mut reader, MAX_ARTWORK_HEADER_BYTES).await?;
+        let header_line = header_line.ok_or_else(|| {
+            IoError::new(ErrorKind::UnexpectedEof, "artwork stream has no header")
+        })?;
+        let header_line = std::str::from_utf8(&header_line)?;
+        let ArtworkHeader::Artwork { key, length } = serde_json::from_str(header_line)?;
         let length = usize::try_from(length).map_err(|_| {
             IoError::new(
                 ErrorKind::InvalidData,
                 "artwork length exceeds platform limits",
             )
         })?;
+        if length > MAX_ARTWORK_BYTES {
+            return Err(IoError::new(ErrorKind::InvalidData, "artwork exceeds size limit").into());
+        }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length)?;
         bytes.resize(length, 0);
         reader.read_exact(&mut bytes).await?;
 
         Ok(ArtworkFrame { key, bytes })
+    }
+}
+
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, IoError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let (consumed, terminated) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Err(IoError::new(
+                    ErrorKind::UnexpectedEof,
+                    "artwork header is incomplete",
+                ));
+            }
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let consumed = newline.map_or(available.len(), |index| index + 1);
+            if line
+                .len()
+                .checked_add(consumed)
+                .is_none_or(|length| length > max_bytes)
+            {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "artwork header exceeds size limit",
+                ));
+            }
+            line.extend_from_slice(&available[..consumed]);
+            (consumed, newline.is_some())
+        };
+        reader.consume(consumed);
+        if terminated {
+            return Ok(Some(line));
+        }
     }
 }
 

@@ -10,13 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message, TransportMode};
+use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message, SEEK_STEPS, TransportMode};
 use iced_runtime::core::{Point, event, mouse};
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing|offline|settings> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing|offline|settings> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
@@ -164,6 +164,7 @@ impl RenderTarget {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    iced_fbdev_experiment::app::load_fonts()?;
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
         return Err(USAGE.into());
@@ -178,10 +179,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             let Some(output) = args.next() else {
                 return Err(USAGE.into());
             };
+            let cover = args.next();
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
             let mut app = App::from_snapshot(snapshot);
+            if let Some(cover) = cover {
+                let artwork = ArtworkFrame {
+                    key: "preview".to_owned(),
+                    bytes: std::fs::read(cover)?,
+                };
+                if !app.apply_artwork(artwork) {
+                    return Err(IoError::new(ErrorKind::InvalidData, "invalid PNG cover").into());
+                }
+            }
             match mode.as_str() {
                 "offline" => app.set_connected(false),
                 "settings" => {
@@ -264,7 +275,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
                 title: "Sample track".to_owned(),
                 artist: "Sample artist".to_owned(),
                 album: Some("Sample album".to_owned()),
-                art_url: None,
+                art_url: Some("preview".to_owned()),
                 track_id: Some("example.track".to_owned()),
                 duration_us: Some(DEMO_DURATION_US),
                 position_us: Some(DEMO_POSITION_US),
@@ -509,7 +520,9 @@ fn parse_control_command(line: &str) -> Result<Message, IoError> {
         (Some("next"), None, None) => Ok(Message::Next),
         (Some("mute"), None, None) => Ok(Message::ToggleMute),
         (Some("volume"), Some(value), None) => parse_percent(value).map(Message::VolumeChanged),
-        (Some("seek"), Some(value), None) => parse_percent(value).map(Message::SeekChanged),
+        (Some("seek"), Some(value), None) => {
+            parse_percent(value).map(|percent| Message::SeekChanged(percent * (SEEK_STEPS / 100)))
+        }
         _ => Err(IoError::new(ErrorKind::InvalidInput, CONTROL_HELP)),
     }
 }
