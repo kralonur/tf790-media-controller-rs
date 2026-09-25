@@ -68,15 +68,17 @@ impl ConnectionEndpoints {
                 "selected TF790_TRANSPORT has no configured host endpoint",
             ));
         }
-        let host = optional_env("TF790_HOST")?
-            .or(optional_env("MEDIA_HOST")?)
-            .or_else(|| selected_host.map(str::to_owned))
-            .ok_or_else(|| {
-                IoError::new(
-                    ErrorKind::NotFound,
-                    "set TF790_HOST or configure the selected TF790 transport endpoint",
-                )
-            })?;
+        let host = match selected_host {
+            Some(host) => host.to_owned(),
+            None => optional_env("TF790_HOST")?
+                .or(optional_env("MEDIA_HOST")?)
+                .ok_or_else(|| {
+                    IoError::new(
+                        ErrorKind::NotFound,
+                        "set TF790_HOST or configure the selected TF790 transport endpoint",
+                    )
+                })?,
+        };
         let initial = ConnectionConfig::from_env_with_host(&host, artwork_width, artwork_height)
             .map_err(IoError::other)?;
         let usb = usb_host
