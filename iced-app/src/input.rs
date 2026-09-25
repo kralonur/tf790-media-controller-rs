@@ -5,10 +5,12 @@ use std::{
 };
 
 use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::TouchUpdate;
 
+// One queued event bounds stale touch input while the render loop catches up.
+const TOUCH_EVENT_QUEUE_CAPACITY: usize = 1;
 // Default touchscreen event node used by the TF790 target project.
 const DEFAULT_INPUT_PATH: &str = "/dev/input/event0";
 
@@ -56,7 +58,7 @@ impl TouchReader {
         })
     }
 
-    fn read_events(&mut self, sender: UnboundedSender<TouchUpdate>) -> io::Result<()> {
+    fn read_events(&mut self, sender: Sender<TouchUpdate>) -> io::Result<()> {
         let Self {
             device,
             x_range,
@@ -95,7 +97,7 @@ impl TouchReader {
                                 y: map_axis(*raw_y, *y_range, *height),
                                 pressed: next_pressed.filter(|value| *value != pressed),
                             };
-                            if sender.send(input).is_err() {
+                            if sender.blocking_send(input).is_err() {
                                 return Ok(());
                             }
                         }
@@ -111,16 +113,16 @@ impl TouchReader {
     }
 }
 
-pub fn start(width: u32, height: u32) -> io::Result<UnboundedReceiver<TouchUpdate>> {
+pub fn start(width: u32, height: u32) -> io::Result<Receiver<TouchUpdate>> {
     let mut reader = TouchReader::open(width, height)?;
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::channel(TOUCH_EVENT_QUEUE_CAPACITY);
     let error_sender = sender.clone();
     drop(
         thread::Builder::new()
             .name("tf790-touch".to_owned())
             .spawn(move || {
                 if let Err(error) = reader.read_events(sender) {
-                    let _ = error_sender.send(TouchUpdate::Error(error.to_string()));
+                    let _ = error_sender.blocking_send(TouchUpdate::Error(error.to_string()));
                 }
             })?,
     );

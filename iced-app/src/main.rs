@@ -7,21 +7,27 @@ mod preview;
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
+    time::Duration,
 };
 
-use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message};
+use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message, TransportMode};
 use iced_runtime::core::{Point, event, mouse};
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing|offline|settings> <output.ppm> | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
 const DEMO_POSITION_US: i64 = 42_000_000;
 const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
+// The target client redraws the playback position every 500 milliseconds by default.
+const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
+// The target client permits no faster than 100-millisecond progress redraws.
+const MIN_POSITION_INTERVAL_MS: u64 = 100;
+const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
 
 enum TouchUpdate {
     Frame {
@@ -32,10 +38,101 @@ enum TouchUpdate {
     Error(String),
 }
 
+struct ConnectionEndpoints {
+    initial: ConnectionConfig,
+    usb: Option<ConnectionConfig>,
+    wifi: Option<ConnectionConfig>,
+    selected: TransportMode,
+}
+
 enum RenderTarget {
     Ppm(std::path::PathBuf),
     #[cfg(target_os = "linux")]
     Framebuffer(Box<fbdev::Panel>),
+}
+
+impl ConnectionEndpoints {
+    fn from_env(artwork_width: u32, artwork_height: u32) -> Result<Self, IoError> {
+        let usb_host = optional_env("TF790_USB_HOST")?;
+        let wifi_host = optional_env("TF790_WIFI_HOST")?;
+        let transport = optional_env("TF790_TRANSPORT")?.unwrap_or_else(|| "wifi".to_owned());
+        let selected = match transport.as_str() {
+            "usb" => TransportMode::Usb,
+            "wifi" => TransportMode::Wifi,
+            _ => return Err(IoError::other("TF790_TRANSPORT must be usb or wifi")),
+        };
+        let configured_hosts = [usb_host.as_deref(), wifi_host.as_deref()];
+        let selected_host = configured_hosts[selected.index()];
+        if configured_hosts.iter().any(Option::is_some) && selected_host.is_none() {
+            return Err(IoError::other(
+                "selected TF790_TRANSPORT has no configured host endpoint",
+            ));
+        }
+        let host = optional_env("TF790_HOST")?
+            .or(optional_env("MEDIA_HOST")?)
+            .or_else(|| selected_host.map(str::to_owned))
+            .ok_or_else(|| {
+                IoError::new(
+                    ErrorKind::NotFound,
+                    "set TF790_HOST or configure the selected TF790 transport endpoint",
+                )
+            })?;
+        let initial = ConnectionConfig::from_env_with_host(&host, artwork_width, artwork_height)
+            .map_err(IoError::other)?;
+        let usb = usb_host
+            .as_deref()
+            .map(|host| initial.with_host(host).map_err(IoError::other))
+            .transpose()?;
+        let wifi = wifi_host
+            .as_deref()
+            .map(|host| initial.with_host(host).map_err(IoError::other))
+            .transpose()?;
+
+        Ok(Self {
+            initial,
+            usb,
+            wifi,
+            selected,
+        })
+    }
+
+    fn available(&self) -> [bool; 2] {
+        [self.usb.is_some(), self.wifi.is_some()]
+    }
+
+    fn select(&mut self, transport: TransportMode) -> Option<ConnectionConfig> {
+        let config = match transport {
+            TransportMode::Usb => self.usb.as_ref(),
+            TransportMode::Wifi => self.wifi.as_ref(),
+        }?;
+        self.selected = transport;
+        Some(config.clone())
+    }
+}
+
+fn optional_env(name: &str) -> Result<Option<String>, IoError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(IoError::new(
+            ErrorKind::InvalidData,
+            format!("{name} must be valid UTF-8"),
+        )),
+    }
+}
+
+fn position_interval() -> Result<Duration, IoError> {
+    let milliseconds = optional_env(POSITION_INTERVAL_ENV)?
+        .map(|value| value.parse::<u64>().map_err(IoError::other))
+        .transpose()?
+        .unwrap_or(DEFAULT_POSITION_INTERVAL_MS);
+    if milliseconds < MIN_POSITION_INTERVAL_MS {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{POSITION_INTERVAL_ENV} must be at least {MIN_POSITION_INTERVAL_MS}"),
+        ));
+    }
+    Ok(Duration::from_millis(milliseconds))
 }
 
 impl RenderTarget {
@@ -68,13 +165,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            preview::write_ppm(&App::from_snapshot(snapshot), output)
+            let mut app = App::from_snapshot(snapshot);
+            match mode.as_str() {
+                "offline" => app.set_connected(false),
+                "settings" => {
+                    app.set_transports(TransportMode::Wifi, [true, true]);
+                    app.apply_local_message(Message::ToggleSettings);
+                }
+                _ => {}
+            }
+            preview::write_ppm(&app, output)
         }
         #[cfg(target_os = "linux")]
         Some("--fbdev") => {
             let Some(mode) = args.next().and_then(|mode| mode.into_string().ok()) else {
                 return Err(USAGE.into());
             };
+            if !matches!(mode.as_str(), "empty" | "playing") {
+                return Err(USAGE.into());
+            }
             let snapshot = fixture_snapshot(&mode)?;
             if args.next().is_some() {
                 return Err(USAGE.into());
@@ -119,6 +228,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
+    let mode = match mode {
+        "offline" | "settings" => "playing",
+        mode => mode,
+    };
     match mode {
         "empty" => Ok(StateSnapshot {
             player: None,
@@ -153,36 +266,40 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
 
 fn render_connected_state(
     mut target: RenderTarget,
-    touch_events: Option<tokio::sync::mpsc::UnboundedReceiver<TouchUpdate>>,
+    touch_events: Option<tokio::sync::mpsc::Receiver<TouchUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let endpoints = ConnectionEndpoints::from_env(ARTWORK_SIZE, ARTWORK_SIZE)?;
+    let interval = position_interval()?;
     let mut initial_app = App::from_snapshot(fixture_snapshot("empty")?);
+    initial_app.set_transports(endpoints.selected, endpoints.available());
     initial_app.set_connected(false);
     target.render(&initial_app, mouse::Cursor::Unavailable)?;
-    let config = ConnectionConfig::from_env(ARTWORK_SIZE, ARTWORK_SIZE).map_err(IoError::other)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime
         .block_on(render_connection(
-            config,
+            endpoints,
             target,
             touch_events,
             watch_updates,
             initial_app,
+            interval,
         ))
         .map_err(IoError::other)?;
     Ok(())
 }
 
 async fn render_connection(
-    config: ConnectionConfig,
+    mut endpoints: ConnectionEndpoints,
     mut target: RenderTarget,
-    mut touch_events: Option<tokio::sync::mpsc::UnboundedReceiver<TouchUpdate>>,
+    mut touch_events: Option<tokio::sync::mpsc::Receiver<TouchUpdate>>,
     watch_updates: bool,
     initial_app: App,
+    position_interval: Duration,
 ) -> ClientResult<()> {
-    let mut session = MediaSession::spawn(config);
+    let mut session = MediaSession::spawn(endpoints.initial.clone());
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = Some(initial_app);
@@ -190,6 +307,11 @@ async fn render_connection(
     let mut down = false;
     let mut last_point = None;
     let mut cursor = mouse::Cursor::Unavailable;
+    let mut position_updates = tokio::time::interval_at(
+        tokio::time::Instant::now() + position_interval,
+        position_interval,
+    );
+    position_updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -200,14 +322,16 @@ async fn render_connection(
                         target.render(app, cursor)?;
                     }
                 }
-                Some(SessionEvent::Connected) => {
-                    if let Some(app) = current_app.as_mut() {
-                        app.set_connected(true);
-                        target.render(app, cursor)?;
-                    }
-                }
+                Some(SessionEvent::Connected) => {}
                 Some(SessionEvent::State(snapshot)) => {
-                    let mut app = App::from_snapshot(snapshot);
+                    let mut app = if let Some(mut app) = current_app.take() {
+                        app.apply_snapshot(snapshot);
+                        app
+                    } else {
+                        App::from_snapshot(snapshot)
+                    };
+                    app.set_transports(endpoints.selected, endpoints.available());
+                    app.set_connected(true);
                     if let Some(frame) = &current_artwork {
                         app.apply_artwork(frame.clone());
                     }
@@ -279,6 +403,26 @@ async fn render_connection(
                             && !messages.is_empty()
                         {
                             for message in messages {
+                                if !app.is_connected()
+                                    && !matches!(
+                                        message,
+                                        Message::ToggleSettings | Message::SelectTransport(_)
+                                    )
+                                {
+                                    continue;
+                                }
+                                if let Message::SelectTransport(transport) = message {
+                                    if app.selected_transport() != transport
+                                        && let Some(config) = endpoints.select(transport)
+                                    {
+                                        session.set_config(config);
+                                        current_artwork = None;
+                                        app.clear_media();
+                                        app.set_connected(false);
+                                        app.apply_local_message(message);
+                                    }
+                                    continue;
+                                }
                                 let command = match message {
                                     Message::SeekChanged(_) | Message::VolumeChanged(_) => None,
                                     _ => app.command_for(message),
@@ -302,6 +446,13 @@ async fn render_connection(
                 }
                 Some(TouchUpdate::Error(error)) => return Err(IoError::other(error).into()),
                 None => touch_events = None,
+            },
+            _ = position_updates.tick() => {
+                if let Some(app) = current_app.as_ref()
+                    && app.is_playing()
+                {
+                    target.render(app, cursor)?;
+                }
             },
             line = input.next_line(), if input_open => match line? {
                 Some(line) if line.trim().is_empty() => {}

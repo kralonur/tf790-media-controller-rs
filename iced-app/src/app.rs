@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced_renderer::Renderer;
 use iced_runtime::core::{Alignment, Color, Element, Font, Length};
 use iced_widget::{
-    Button, Column, Container, Row, Slider, Text, Theme,
+    Button, Column, Container, Row, Slider, Stack, Text, Theme,
     image::{Handle, Image},
 };
 use media_client::ArtworkFrame;
@@ -18,6 +18,23 @@ const PRIMARY_BUTTON_SIZE: f32 = 88.0;
 const SECONDARY_BUTTON_SIZE: f32 = 72.0;
 // The seek slider uses one step per percentage point.
 const PROGRESS_STEPS: u32 = 100;
+// Keep the settings sheet below the header so it cannot cover the volume controls.
+const SETTINGS_TOP_OFFSET: f32 = 104.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportMode {
+    Usb,
+    Wifi,
+}
+
+impl TransportMode {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Usb => 0,
+            Self::Wifi => 1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message {
@@ -29,11 +46,19 @@ pub enum Message {
     VolumeChanged(u32),
     VolumeReleased,
     ToggleMute,
+    SelectNextPlayer,
+    ToggleSettings,
+    SelectTransport(TransportMode),
 }
 
 pub struct App {
     state: MediaState,
     connected: bool,
+    position_anchor: Instant,
+    players: Vec<String>,
+    settings_open: bool,
+    transport: TransportMode,
+    available_transports: [bool; 2],
     player_id: Option<String>,
     track_id: Option<String>,
     artwork_key: Option<String>,
@@ -45,6 +70,11 @@ impl App {
         Self {
             state,
             connected: true,
+            position_anchor: Instant::now(),
+            players: Vec::new(),
+            settings_open: false,
+            transport: TransportMode::Wifi,
+            available_transports: [false; 2],
             player_id: None,
             track_id: None,
             artwork_key: None,
@@ -103,6 +133,11 @@ impl App {
                 muted: snapshot.muted,
             },
             connected: true,
+            position_anchor: Instant::now(),
+            players: snapshot.players,
+            settings_open: false,
+            transport: TransportMode::Wifi,
+            available_transports: [false; 2],
             player_id,
             track_id,
             artwork_key,
@@ -112,6 +147,61 @@ impl App {
 
     pub fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    pub fn set_transports(&mut self, selected: TransportMode, available: [bool; 2]) {
+        self.transport = selected;
+        self.available_transports = available;
+    }
+
+    pub fn clear_media(&mut self) {
+        self.state = MediaState::default();
+        self.players.clear();
+        self.player_id = None;
+        self.track_id = None;
+        self.artwork_key = None;
+        self.artwork = None;
+        self.position_anchor = Instant::now();
+    }
+
+    pub fn apply_snapshot(&mut self, snapshot: StateSnapshot) {
+        let mut updated = Self::from_snapshot(snapshot);
+        updated.connected = self.connected;
+        updated.settings_open = self.settings_open;
+        updated.transport = self.transport;
+        updated.available_transports = self.available_transports;
+        if updated.artwork_key == self.artwork_key {
+            updated.artwork = self.artwork.clone();
+        }
+        *self = updated;
+    }
+
+    pub fn selected_transport(&self) -> TransportMode {
+        self.transport
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.connected && self.state.playback_status == PlaybackStatus::Playing
+    }
+
+    fn position_at(&self, now: Instant) -> Duration {
+        let position = if self.state.playback_status == PlaybackStatus::Playing {
+            self.state
+                .position
+                .saturating_add(now.duration_since(self.position_anchor))
+        } else {
+            self.state.position
+        };
+        self.state
+            .current_track
+            .as_ref()
+            .and_then(|track| track.duration)
+            .map(|duration| position.min(duration))
+            .unwrap_or(position)
     }
 
     pub fn apply_artwork(&mut self, frame: ArtworkFrame) -> bool {
@@ -137,6 +227,21 @@ impl App {
             Message::ToggleMute => Some(ClientCommand::Mute {
                 muted: !self.state.muted,
             }),
+            Message::SelectNextPlayer => {
+                if self.players.len() < 2 {
+                    return None;
+                }
+                let current = self.player_id.as_deref();
+                let index = self
+                    .players
+                    .iter()
+                    .position(|player| Some(player.as_str()) == current)
+                    .unwrap_or(0);
+                Some(ClientCommand::Select {
+                    id: self.players[(index + 1) % self.players.len()].clone(),
+                })
+            }
+            Message::ToggleSettings | Message::SelectTransport(_) => None,
             Message::Previous => {
                 let track = self.state.current_track.as_ref()?;
                 if !track.can_previous {
@@ -161,7 +266,7 @@ impl App {
             Message::SeekReleased => {
                 let duration = self.state.current_track.as_ref()?.duration?;
                 self.command_for(Message::SeekChanged(progress_value(
-                    self.state.position,
+                    self.position_at(Instant::now()),
                     Some(duration),
                 )))
             }
@@ -195,6 +300,7 @@ impl App {
                 {
                     self.state.position = duration
                         .mul_f64(f64::from(value.min(PROGRESS_STEPS)) / f64::from(PROGRESS_STEPS));
+                    self.position_anchor = Instant::now();
                 }
             }
             Message::VolumeChanged(value) => {
@@ -204,13 +310,21 @@ impl App {
                 self.state.muted = !self.state.muted;
             }
             Message::PlayPause => {
+                let now = Instant::now();
+                self.state.position = self.position_at(now);
+                self.position_anchor = now;
                 self.state.playback_status = match self.state.playback_status {
                     PlaybackStatus::Playing => PlaybackStatus::Paused,
                     PlaybackStatus::Paused | PlaybackStatus::Stopped => PlaybackStatus::Playing,
                 };
             }
-            Message::Previous | Message::Next | Message::SeekReleased | Message::VolumeReleased => {
-            }
+            Message::ToggleSettings => self.settings_open = !self.settings_open,
+            Message::SelectTransport(transport) => self.transport = transport,
+            Message::Previous
+            | Message::Next
+            | Message::SeekReleased
+            | Message::VolumeReleased
+            | Message::SelectNextPlayer => {}
         }
     }
 
@@ -233,9 +347,7 @@ impl App {
             .unwrap_or_else(|| "Open a player on your PC".to_owned());
         let album = track.and_then(|track| track.album.as_deref());
         let duration = track.and_then(|track| track.duration);
-        let position = duration
-            .map(|duration| self.state.position.min(duration))
-            .unwrap_or(self.state.position);
+        let position = self.position_at(Instant::now());
         let seek_enabled = self.connected
             && track.is_some_and(|track| track.can_seek)
             && duration.is_some_and(|duration| !duration.is_zero());
@@ -243,11 +355,28 @@ impl App {
         let volume = self.state.volume_percent.min(100);
         let volume_enabled = self.connected;
 
+        let player_name = self
+            .player_id
+            .as_deref()
+            .map(|id| id.rsplit('.').next().unwrap_or("Player"))
+            .unwrap_or("NO PLAYER");
+        let player_selector: Element<'_, Message, Theme, Renderer> = if self.players.len() > 1 {
+            control_button(
+                format!("{player_name} ▾"),
+                false,
+                self.connected,
+                Some(Message::SelectNextPlayer),
+            )
+            .into()
+        } else {
+            secondary(player_name, 18).into()
+        };
         let header = Row::new()
             .spacing(20)
             .align_y(Alignment::Center)
             .push(label("TF / MEDIA", 28, color(164, 230, 199)))
             .push(secondary("DESKTOP REMOTE", 18))
+            .push(player_selector)
             .push(Container::new("").width(Length::Fill))
             .push(secondary(
                 if self.connected { "ONLINE" } else { "OFFLINE" },
@@ -367,13 +496,18 @@ impl App {
                     self.connected,
                     Some(Message::ToggleMute),
                 ))
-                .push(control_button("SETTINGS", false, false, None)),
+                .push(control_button(
+                    "SETTINGS",
+                    false,
+                    true,
+                    Some(Message::ToggleSettings),
+                )),
         )
         .padding([10, 24])
         .width(Length::Fill)
         .height(Length::Fixed(84.0));
 
-        Container::new(
+        let base = Container::new(
             Column::new()
                 .spacing(22)
                 .push(header)
@@ -383,8 +517,52 @@ impl App {
         .padding(32)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|_| iced_widget::container::Style::default().background(color(12, 20, 29)))
-        .into()
+        .style(|_| iced_widget::container::Style::default().background(color(12, 20, 29)));
+
+        if self.settings_open {
+            let transport_row = Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(control_button(
+                    "USB",
+                    self.transport == TransportMode::Usb,
+                    self.available_transports[TransportMode::Usb.index()],
+                    Some(Message::SelectTransport(TransportMode::Usb)),
+                ))
+                .push(control_button(
+                    "WI-FI",
+                    self.transport == TransportMode::Wifi,
+                    self.available_transports[TransportMode::Wifi.index()],
+                    Some(Message::SelectTransport(TransportMode::Wifi)),
+                ));
+            let settings = card(
+                Column::new()
+                    .spacing(12)
+                    .push(label("SETTINGS", 22, color(164, 230, 199)))
+                    .push(secondary("CONNECTION", 16))
+                    .push(transport_row),
+            )
+            .padding(18);
+            let overlay = Container::new(settings)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced_runtime::core::alignment::Horizontal::Right)
+                .align_y(iced_runtime::core::alignment::Vertical::Top)
+                .padding(iced_runtime::core::Padding {
+                    top: SETTINGS_TOP_OFFSET,
+                    bottom: 0.0,
+                    left: 0.0,
+                    right: 32.0,
+                });
+            Stack::new()
+                .push(base)
+                .push(overlay)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base.into()
+        }
     }
 }
 
@@ -414,7 +592,7 @@ fn card<'a>(
 }
 
 fn control_button(
-    text: &'static str,
+    text: impl Into<String>,
     primary: bool,
     enabled: bool,
     message: Option<Message>,
