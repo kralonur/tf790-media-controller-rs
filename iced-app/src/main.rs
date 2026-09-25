@@ -442,7 +442,9 @@ async fn render_connection(
                                 if !app.is_connected()
                                     && !matches!(
                                         message,
-                                        Message::ToggleSettings | Message::SelectTransport(_)
+                                        Message::ToggleSettings
+                                            | Message::SelectTransport(_)
+                                            | Message::BrightnessChanged(_)
                                     )
                                 {
                                     continue;
