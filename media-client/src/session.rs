@@ -88,7 +88,24 @@ async fn run(
             return;
         }
 
+        // Artwork arrives on server-initiated streams. Give it its own task: inside the select
+        // below, an unfinished `accept_uni` future would be dropped whenever a state line wins
+        // the race, losing the stream and with it the cover image.
         let mut artwork = client.artwork_receiver();
+        let artwork_events = events.clone();
+        let artwork_task = tokio::spawn(async move {
+            loop {
+                match artwork.receive_next().await {
+                    Ok(frame) => {
+                        if artwork_events.send(SessionEvent::Artwork(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
         let mut disconnect_reason = None;
         let mut config_changed = false;
         loop {
@@ -109,26 +126,19 @@ async fn run(
                         break;
                     }
                 },
-                frame = artwork.receive_next() => match frame {
-                    Ok(frame) => {
-                        if events.send(SessionEvent::Artwork(frame)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        disconnect_reason = Some(error.to_string());
-                        break;
-                    }
-                },
                 command = commands.recv() => match command {
                     Some(command) => if let Err(error) = client.send_command(&command).await {
                         disconnect_reason = Some(error.to_string());
                         break;
                     },
-                    None => return,
+                    None => {
+                        artwork_task.abort();
+                        return;
+                    }
                 },
                 changed = config_changes.changed() => {
                     if changed.is_err() {
+                        artwork_task.abort();
                         return;
                     }
                     config = config_changes.borrow_and_update().clone();
@@ -137,6 +147,7 @@ async fn run(
                 }
             }
         }
+        artwork_task.abort();
 
         while commands.try_recv().is_ok() {}
         if events
