@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
+use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::InputUpdate;
@@ -71,10 +71,12 @@ impl TouchReader {
             raw_y,
         } = self;
         let mut pressed = false;
-        let mut pending_pressed = None;
-        let mut position_changed = false;
 
         loop {
+            let mut next_pressed = None;
+            let mut position_changed = false;
+            // Drain every report the device has ready, then report only the latest state so a
+            // busy render loop cannot replay a backlog of stale drag positions.
             for event in device.fetch_events()? {
                 match event.event_type() {
                     EventType::ABSOLUTE if event.code() == AbsoluteAxisCode::ABS_X.0 => {
@@ -86,30 +88,25 @@ impl TouchReader {
                         position_changed = true;
                     }
                     EventType::KEY if event.code() == KeyCode::BTN_TOUCH.0 => {
-                        pending_pressed = Some(event.value() != 0);
-                    }
-                    EventType::SYNCHRONIZATION
-                        if event.code() == SynchronizationCode::SYN_REPORT.0 =>
-                    {
-                        let next_pressed = pending_pressed.take();
-                        let state_changed = next_pressed.is_some_and(|value| value != pressed);
-                        if state_changed || (pressed && position_changed) {
-                            let input = InputUpdate::TouchFrame {
-                                x: map_axis(*raw_x, *x_range, *width),
-                                y: map_axis(*raw_y, *y_range, *height),
-                                pressed: next_pressed.filter(|value| *value != pressed),
-                            };
-                            if sender.blocking_send(input).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        if let Some(next_pressed) = next_pressed {
-                            pressed = next_pressed;
-                        }
-                        position_changed = false;
+                        next_pressed = Some(event.value() != 0);
                     }
                     _ => {}
                 }
+            }
+
+            let state_changed = next_pressed.is_some_and(|value| value != pressed);
+            if state_changed || (pressed && position_changed) {
+                let input = InputUpdate::TouchFrame {
+                    x: map_axis(*raw_x, *x_range, *width),
+                    y: map_axis(*raw_y, *y_range, *height),
+                    pressed: next_pressed.filter(|value| *value != pressed),
+                };
+                if sender.blocking_send(input).is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(next_pressed) = next_pressed {
+                pressed = next_pressed;
             }
         }
     }

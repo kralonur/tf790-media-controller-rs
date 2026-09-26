@@ -9,11 +9,19 @@ mod preview;
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
-use iced_fbdev_experiment::app::{ARTWORK_SIZE, App, Message, SEEK_STEPS, TransportMode};
-use iced_runtime::core::{Point, event, mouse};
+use iced_fbdev_experiment::app::{
+    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, SEEK_STEPS, Screen, TransportMode, draw,
+    input_damage, message_damage,
+};
+use iced_renderer::Renderer;
+use iced_runtime::{
+    core::{Font, Pixels, Point, event, mouse},
+    user_interface,
+};
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -48,10 +56,18 @@ struct ConnectionEndpoints {
     selected: TransportMode,
 }
 
+#[cfg(target_os = "linux")]
+struct FramebufferTarget {
+    panel: fbdev::Panel,
+    renderer: Renderer,
+    frame: FrameBuffer,
+    cache: user_interface::Cache,
+}
+
 enum RenderTarget {
-    Ppm(std::path::PathBuf),
+    Ppm(PathBuf),
     #[cfg(target_os = "linux")]
-    Framebuffer(Box<fbdev::Panel>),
+    Framebuffer(Box<FramebufferTarget>),
 }
 
 impl ConnectionEndpoints {
@@ -141,11 +157,22 @@ fn position_interval() -> Result<Duration, IoError> {
 }
 
 impl RenderTarget {
+    fn screen(&self) -> Screen {
+        match self {
+            Self::Ppm(_) => Screen::default(),
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(target) => Screen {
+                width: target.panel.width() as usize,
+                height: target.panel.height() as usize,
+            },
+        }
+    }
+
     fn brightness_percent(&self) -> Option<u32> {
         match self {
             Self::Ppm(_) => None,
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.brightness_percent(),
+            Self::Framebuffer(target) => target.panel.brightness_percent(),
         }
     }
 
@@ -153,7 +180,7 @@ impl RenderTarget {
         match self {
             Self::Ppm(_) => Ok(()),
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.set_brightness_percent(percent),
+            Self::Framebuffer(target) => target.panel.set_brightness_percent(percent),
         }
     }
 
@@ -161,7 +188,7 @@ impl RenderTarget {
         match self {
             Self::Ppm(_) => false,
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.screen_is_off(),
+            Self::Framebuffer(target) => target.panel.screen_is_off(),
         }
     }
 
@@ -169,17 +196,74 @@ impl RenderTarget {
         match self {
             Self::Ppm(_) => Ok(()),
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.toggle_screen_power(),
+            Self::Framebuffer(target) => target.panel.toggle_screen_power(),
         }
     }
 
-    fn render(&mut self, app: &App, cursor: mouse::Cursor) -> Result<(), IoError> {
+    fn update(
+        &mut self,
+        app: &App,
+        events: &[event::Event],
+        cursor: mouse::Cursor,
+    ) -> Vec<Message> {
+        match self {
+            Self::Ppm(_) => Vec::new(),
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(target) => {
+                let cache = std::mem::replace(&mut target.cache, user_interface::Cache::new());
+                let mut ui = user_interface::UserInterface::build(
+                    app.view(),
+                    app.screen().size(),
+                    cache,
+                    &mut target.renderer,
+                );
+                let mut clipboard = iced_runtime::core::clipboard::Null;
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    events,
+                    cursor,
+                    &mut target.renderer,
+                    &mut clipboard,
+                    &mut messages,
+                );
+                target.cache = ui.into_cache();
+                messages
+            }
+        }
+    }
+
+    fn render(
+        &mut self,
+        app: &App,
+        cursor: mouse::Cursor,
+        damage: DamageSet,
+    ) -> Result<(), IoError> {
         match self {
             Self::Ppm(path) => {
                 preview::write_ppm(app, path).map_err(|error| IoError::other(error.to_string()))
             }
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(panel) => panel.render(app, cursor),
+            Self::Framebuffer(target) => {
+                let FramebufferTarget {
+                    panel,
+                    renderer,
+                    frame,
+                    cache,
+                } = target.as_mut();
+                let current = std::mem::replace(cache, user_interface::Cache::new());
+                *cache = draw(
+                    app,
+                    current,
+                    renderer,
+                    frame,
+                    &mut |pixels, x0, y0, x1, y1| {
+                        panel.blit_screen_region(pixels, x0, y0, x1, y1);
+                    },
+                    cursor,
+                    damage,
+                );
+                Ok(())
+            }
         }
     }
 }
@@ -211,22 +295,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            let mut app = App::from_snapshot(snapshot);
+            let mut app = App::new(
+                Screen::default(),
+                TransportMode::Wifi,
+                [true, true],
+                DEMO_VOLUME_PERCENT,
+                true,
+            );
+            app.apply_state(snapshot);
             if let Some(cover) = cover {
-                let artwork = ArtworkFrame {
-                    key: "preview".to_owned(),
-                    bytes: std::fs::read(cover)?,
-                };
-                if !app.apply_artwork(artwork) {
-                    return Err(IoError::new(ErrorKind::InvalidData, "invalid PNG cover").into());
-                }
+                app.apply_artwork("preview", Some(&std::fs::read(cover)?));
             }
             match mode.as_str() {
-                "offline" => app.set_connected(false),
+                "offline" => {
+                    app.set_connected(false);
+                }
                 "settings" => {
-                    app.set_transports(TransportMode::Wifi, [true, true]);
-                    app.set_brightness(Some(70));
-                    app.apply_local_message(Message::ToggleSettings);
+                    app.handle(Message::ToggleSettings);
+                    app.set_brightness(70);
                 }
                 _ => {}
             }
@@ -244,7 +330,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            fbdev::write(&App::from_snapshot(snapshot))?;
+            let mut app = App::new(
+                Screen::default(),
+                TransportMode::Wifi,
+                [false, false],
+                DEMO_VOLUME_PERCENT,
+                true,
+            );
+            app.apply_state(snapshot);
+            fbdev::write(&app)?;
             Ok(())
         }
         Some("--connect") => {
@@ -274,7 +368,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             let size = panel.size();
             let input_events = input::start(size.width, size.height)?;
             render_connected_state(
-                RenderTarget::Framebuffer(Box::new(panel)),
+                RenderTarget::Framebuffer(Box::new(FramebufferTarget {
+                    panel,
+                    renderer: Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+                    frame: FrameBuffer::new(Screen {
+                        width: size.width as usize,
+                        height: size.height as usize,
+                    }),
+                    cache: user_interface::Cache::new(),
+                })),
                 Some(input_events),
                 true,
             )
@@ -321,17 +423,21 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
 }
 
 fn render_connected_state(
-    mut target: RenderTarget,
+    target: RenderTarget,
     input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
     let endpoints = ConnectionEndpoints::from_env(ARTWORK_SIZE, ARTWORK_SIZE)?;
     let interval = position_interval()?;
-    let mut initial_app = App::from_snapshot(fixture_snapshot("empty")?);
-    initial_app.set_transports(endpoints.selected, endpoints.available());
-    initial_app.set_brightness(target.brightness_percent());
+    let mut initial_app = App::new(
+        target.screen(),
+        endpoints.selected,
+        endpoints.available(),
+        target.brightness_percent().unwrap_or(70),
+        target.brightness_percent().is_some(),
+    );
+    initial_app.apply_state(fixture_snapshot("empty")?);
     initial_app.set_connected(false);
-    target.render(&initial_app, mouse::Cursor::Unavailable)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -360,10 +466,12 @@ async fn render_connection(
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = Some(initial_app);
-    let mut current_artwork: Option<ArtworkFrame> = None;
+    // Artwork arrives on its own QUIC stream, so it can precede the state that names it.
+    let mut pending_artwork: Option<ArtworkFrame> = None;
     let mut down = false;
     let mut last_point = None;
     let mut cursor = mouse::Cursor::Unavailable;
+    let mut last_position_draw = Instant::now();
     let mut position_updates = tokio::time::interval_at(
         tokio::time::Instant::now() + position_interval,
         position_interval,
@@ -371,6 +479,10 @@ async fn render_connection(
     position_updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+
+    if let Some(app) = current_app.as_ref() {
+        target.render(app, cursor, DamageSet::full())?;
+    }
 
     loop {
         tokio::select! {
@@ -381,41 +493,71 @@ async fn render_connection(
             event = session.receive() => match event {
                 Some(SessionEvent::Connecting) => {
                     if let Some(app) = current_app.as_mut() {
-                        app.set_connected(false);
-                        target.render(app, cursor)?;
+                        let damage = app.set_connected(false);
+                        target.render(app, cursor, damage)?;
                     }
                 }
                 Some(SessionEvent::Connected) => {}
                 Some(SessionEvent::State(snapshot)) => {
-                    let mut app = if let Some(mut app) = current_app.take() {
-                        app.apply_snapshot(snapshot);
-                        app
-                    } else {
-                        App::from_snapshot(snapshot)
-                    };
-                    app.set_transports(endpoints.selected, endpoints.available());
-                    app.set_connected(true);
-                    if let Some(frame) = &current_artwork {
-                        app.apply_artwork(frame.clone());
-                    }
-                    target.render(&app, cursor)?;
-                    current_app = Some(app);
-                    if !watch_updates {
-                        return Ok(());
+                    if let Some(app) = current_app.as_mut() {
+                        let mut damage = app.apply_state(snapshot);
+                        let key = app.expected_artwork_key();
+                        // Only drop the cover when the track genuinely has none. Servers may
+                        // re-key the same artwork (a volatile source URL), and clearing on every
+                        // key change would flash the panel back to the placeholder.
+                        let has_art = app
+                            .state()
+                            .and_then(|state| state.player.as_ref())
+                            .is_some_and(|player| {
+                                player
+                                    .art_url
+                                    .as_deref()
+                                    .is_some_and(|art| !art.is_empty())
+                            });
+                        if !has_art && app.artwork_key().is_some() {
+                            damage.merge(app.clear_artwork());
+                        }
+                        if let Some(frame) = pending_artwork
+                            .as_ref()
+                            .filter(|frame| Some(&frame.key) == key.as_ref())
+                        {
+                            let frame = frame.clone();
+                            pending_artwork = None;
+                            damage.merge(app.apply_artwork(&frame.key, Some(&frame.bytes)));
+                        }
+                        if let Some(frame) = pending_artwork
+                            .as_ref()
+                            .filter(|frame| Some(&frame.key) == key.as_ref())
+                        {
+                            let frame = frame.clone();
+                            pending_artwork = None;
+                            damage.merge(app.apply_artwork(&frame.key, Some(&frame.bytes)));
+                        }
+                        if damage.contains_seek() {
+                            last_position_draw = Instant::now();
+                        }
+                        target.render(app, cursor, damage)?;
+                        if !watch_updates {
+                            return Ok(());
+                        }
                     }
                 }
                 Some(SessionEvent::Artwork(frame)) => {
-                    current_artwork = Some(frame.clone());
-                    if let Some(app) = current_app.as_mut()
-                        && app.apply_artwork(frame)
-                    {
-                        target.render(app, cursor)?;
+                    if let Some(app) = current_app.as_mut() {
+                        if app.expected_artwork_key().as_deref() == Some(frame.key.as_str()) {
+                            let damage = app.apply_artwork(&frame.key, Some(&frame.bytes));
+                            target.render(app, cursor, damage)?;
+                        } else {
+                            // Hold it until the state that names this artwork arrives.
+                            pending_artwork = Some(frame);
+                        }
                     }
                 }
-                Some(SessionEvent::Disconnected(_reason)) => {
+                Some(SessionEvent::Disconnected(reason)) => {
                     if let Some(app) = current_app.as_mut() {
-                        app.set_connected(false);
-                        target.render(app, cursor)?;
+                        let mut damage = app.set_connected(false);
+                        damage.merge(app.set_error(reason));
+                        target.render(app, cursor, damage)?;
                     }
                 }
                 None => {
@@ -460,17 +602,17 @@ async fn render_connection(
 
                     if !events.is_empty() {
                         let cursor_for_event = mouse::Cursor::Available(point);
-                        let messages = match &mut target {
-                            #[cfg(target_os = "linux")]
-                            RenderTarget::Framebuffer(panel) => current_app
-                                .as_ref()
-                                .map(|app| panel.update(app, &events, cursor_for_event))
-                                .unwrap_or_default(),
-                            RenderTarget::Ppm(_) => Vec::new(),
-                        };
-                        if let Some(app) = current_app.as_mut()
-                            && !messages.is_empty()
-                        {
+                        let mut damage = DamageSet::default();
+                        if let Some(app) = current_app.as_mut() {
+                            let messages = target.update(app, &events, cursor_for_event);
+                            // A drag repaints the tagged widget under the cursor; section damage
+                            // would repaint the whole column that happens to contain it.
+                            damage.merge(if down && pressed.is_none() {
+                                DamageSet::default()
+                            } else {
+                                message_damage(&messages)
+                            });
+                            damage.merge(input_damage());
                             for message in messages {
                                 if !app.is_connected()
                                     && !matches!(
@@ -482,54 +624,48 @@ async fn render_connection(
                                 {
                                     continue;
                                 }
-                                if let Message::SelectTransport(transport) = message {
-                                    if app.selected_transport() != transport
-                                        && let Some(config) = endpoints.select(transport)
-                                    {
-                                        session.set_config(config);
-                                        current_artwork = None;
-                                        app.clear_media();
-                                        app.set_connected(false);
-                                        app.apply_local_message(message);
+                                if let Message::BrightnessChanged(percent) = message {
+                                    if app.brightness_available() {
+                                        app.set_brightness(percent);
+                                        target.set_brightness_percent(percent)?;
                                     }
                                     continue;
                                 }
-                                if let Message::BrightnessChanged(percent) = message {
-                                    if !app.brightness_available() {
-                                        continue;
-                                    }
-                                    target.set_brightness_percent(percent)?;
-                                }
-                                let command = match message {
-                                    Message::SeekChanged(_) | Message::VolumeChanged(_) => None,
-                                    _ => app.command_for(message),
-                                };
-                                app.apply_local_message(message);
+                                let command = app.handle(message);
                                 if let Some(command) = command
                                     && !session.send_command(command)
                                 {
                                     return Err(IoError::other("media session stopped").into());
                                 }
                             }
+                            if let Some(transport) = app.take_pending_transport()
+                                && let Some(config) = endpoints.select(transport)
+                            {
+                                session.set_config(config);
+                            }
                             cursor = if down {
                                 mouse::Cursor::Available(point)
                             } else {
                                 mouse::Cursor::Unavailable
                             };
-                            target.render(app, cursor)?;
+                            target.render(app, cursor, damage)?;
                         }
                         last_point = Some(point);
                     }
                 }
                 Some(InputUpdate::ScreenPowerPressed) => {
                     if down
-                        && let (RenderTarget::Framebuffer(panel), Some(app)) =
-                            (&mut target, current_app.as_ref())
+                        && let Some(app) = current_app.as_ref()
                     {
                         let release = [event::Event::Mouse(mouse::Event::ButtonReleased(
                             mouse::Button::Left,
                         ))];
-                        let _ = panel.update(app, &release, mouse::Cursor::Unavailable);
+                        let messages = target.update(app, &release, mouse::Cursor::Unavailable);
+                        if let Some(app) = current_app.as_mut() {
+                            for message in messages {
+                                let _ = app.handle(message);
+                            }
+                        }
                     }
                     down = false;
                     last_point = None;
@@ -540,23 +676,42 @@ async fn render_connection(
                 None => input_events = None,
             },
             _ = position_updates.tick() => {
+                let now = Instant::now();
                 if let Some(app) = current_app.as_mut() {
-                    let expired = app.expire_pending(Instant::now());
-                    if app.is_playing() || expired {
-                        target.render(app, cursor)?;
+                    let mut damage = app.expire_pending(now);
+                    let playing = app
+                        .state()
+                        .and_then(|state| state.player.as_ref())
+                        .is_some_and(|player| {
+                            player.status == "Playing"
+                                && player
+                                    .duration_us
+                                    .is_some_and(|duration| app.position_us_at(now) < duration)
+                        });
+                    if app.is_connected()
+                        && playing
+                        && now.duration_since(last_position_draw) >= position_interval
+                    {
+                        damage.merge(iced_fbdev_experiment::app::seek_damage());
+                        last_position_draw = now;
+                    }
+                    if !damage.is_empty() {
+                        target.render(app, cursor, damage)?;
                     }
                 }
             },
             line = input.next_line(), if input_open => match line? {
                 Some(line) if line.trim().is_empty() => {}
                 Some(line) => {
-                    let message = parse_control_command(&line)?;
-                    let command = current_app
-                        .as_ref()
-                        .and_then(|app: &App| app.command_for(message))
-                        .ok_or_else(|| IoError::other("command is unavailable in the current state"))?;
-                    if !session.send_command(command) {
-                        return Err(IoError::other("media session stopped").into());
+                    for message in parse_control_messages(&line)? {
+                        if let Some(app) = current_app.as_mut() {
+                            let command = app.handle(message);
+                            if let Some(command) = command
+                                && !session.send_command(command)
+                            {
+                                return Err(IoError::other("media session stopped").into());
+                            }
+                        }
                     }
                 }
                 None => input_open = false,
@@ -581,20 +736,30 @@ async fn shutdown_signal() -> Result<(), IoError> {
     }
 }
 
-fn parse_control_command(line: &str) -> Result<Message, IoError> {
+fn parse_control_messages(line: &str) -> Result<Vec<Message>, IoError> {
     let mut parts = line.split_whitespace();
     let action = parts.next();
     let argument = parts.next();
     let extra_argument = parts.next();
 
     match (action, argument, extra_argument) {
-        (Some("toggle"), None, None) => Ok(Message::PlayPause),
-        (Some("previous"), None, None) => Ok(Message::Previous),
-        (Some("next"), None, None) => Ok(Message::Next),
-        (Some("mute"), None, None) => Ok(Message::ToggleMute),
-        (Some("volume"), Some(value), None) => parse_percent(value).map(Message::VolumeChanged),
+        (Some("toggle"), None, None) => Ok(vec![Message::PlayPause]),
+        (Some("previous"), None, None) => Ok(vec![Message::Previous]),
+        (Some("next"), None, None) => Ok(vec![Message::Next]),
+        (Some("mute"), None, None) => Ok(vec![Message::Mute]),
+        (Some("volume"), Some(value), None) => {
+            let percent = parse_percent(value)?;
+            Ok(vec![
+                Message::VolumeChanged(percent),
+                Message::VolumeReleased,
+            ])
+        }
         (Some("seek"), Some(value), None) => {
-            parse_percent(value).map(|percent| Message::SeekChanged(percent * (SEEK_STEPS / 100)))
+            let percent = parse_percent(value)?;
+            Ok(vec![
+                Message::SeekChanged(percent * (SEEK_STEPS / 100)),
+                Message::SeekReleased,
+            ])
         }
         _ => Err(IoError::new(ErrorKind::InvalidInput, CONTROL_HELP)),
     }

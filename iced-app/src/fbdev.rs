@@ -5,18 +5,14 @@ use std::{
     ptr::NonNull,
 };
 
-use iced_fbdev_experiment::app::MIN_BRIGHTNESS_PERCENT;
+use iced_fbdev_experiment::app::{self, App, DamageSet, FrameBuffer, MIN_BRIGHTNESS_PERCENT};
 use iced_renderer::Renderer;
 use iced_runtime::{
-    core::{
-        Color, Font, Pixels, Size, clipboard, event, mouse,
-        renderer::{self, Headless},
-    },
-    user_interface::{self, UserInterface},
+    core::{Font, Pixels, Size, mouse},
+    user_interface,
 };
-use iced_widget::Theme;
 
-use crate::{App, Message, layer::DisplayLayer};
+use crate::layer::DisplayLayer;
 
 // The TF790 panel's geometry, used only when FBIOGET_VSCREENINFO is unavailable.
 const DEFAULT_WIDTH: u32 = 1600;
@@ -52,8 +48,6 @@ pub struct Panel {
     bytes: usize,
     width: u32,
     height: u32,
-    renderer: Renderer,
-    cache: user_interface::Cache,
     brightness: Option<DisplayBrightness>,
 }
 
@@ -108,14 +102,20 @@ impl Panel {
             bytes,
             width,
             height,
-            renderer: Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
-            cache: user_interface::Cache::new(),
             brightness: DisplayBrightness::open().ok(),
         })
     }
 
     pub fn size(&self) -> Size<u32> {
         Size::new(self.width, self.height)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
     }
 
     pub fn brightness_percent(&self) -> Option<u32> {
@@ -149,51 +149,24 @@ impl Panel {
             .toggle_screen_power()
     }
 
-    fn layout_size(&self) -> Size<f32> {
-        Size::new(self.width as f32, self.height as f32)
-    }
-
-    pub fn update(
+    // Copy one screen-coordinate rectangle from the offscreen UI buffer into fb0.
+    pub fn blit_screen_region(
         &mut self,
-        app: &App,
-        events: &[event::Event],
-        cursor: mouse::Cursor,
-    ) -> Vec<Message> {
-        let cache = std::mem::replace(&mut self.cache, user_interface::Cache::new());
-        let mut ui =
-            UserInterface::build(app.view(), self.layout_size(), cache, &mut self.renderer);
-        let mut clipboard = clipboard::Null;
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            events,
-            cursor,
-            &mut self.renderer,
-            &mut clipboard,
-            &mut messages,
-        );
-        self.cache = ui.into_cache();
-        messages
-    }
-
-    fn blit_rgba(&mut self, rgba: &[u8]) -> io::Result<()> {
-        let width = usize::try_from(self.width).map_err(|_| invalid_frame())?;
-        let height = usize::try_from(self.height).map_err(|_| invalid_frame())?;
-        let expected_bytes = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(invalid_frame)?;
-        if rgba.len() != expected_bytes {
-            return Err(invalid_frame());
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let source = (y * width + x) * 4;
-                // TF790's framebuffer uses 0xAARRGGBB words.
-                let pixel = (u32::from(rgba[source + 3]) << 24)
-                    | (u32::from(rgba[source]) << 16)
-                    | (u32::from(rgba[source + 1]) << 8)
-                    | u32::from(rgba[source + 2]);
+        pixels: &[u32],
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let x0 = x0.min(width);
+        let y0 = y0.min(height);
+        let x1 = x1.min(width);
+        let y1 = y1.min(height);
+        for y in y0..y1 {
+            let row = &pixels[y * width..y * width + width];
+            for (x, &pixel) in row.iter().enumerate().take(x1).skip(x0) {
                 // The display engine scans the buffer transposed and vertically flipped.
                 let destination = x * height + (height - 1 - y);
                 // SAFETY: bounds above ensure `destination < width * height`, which is the
@@ -201,7 +174,6 @@ impl Panel {
                 unsafe { self.pixels.as_ptr().add(destination).write(pixel) };
             }
         }
-        Ok(())
     }
 }
 
@@ -214,24 +186,19 @@ impl Drop for Panel {
 
 pub fn write(app: &App) -> io::Result<()> {
     let mut panel = Panel::open()?;
-    panel.render(app, mouse::Cursor::Unavailable)
-}
-
-impl Panel {
-    pub fn render(&mut self, app: &App, cursor: mouse::Cursor) -> io::Result<()> {
-        let cache = std::mem::replace(&mut self.cache, user_interface::Cache::new());
-        let mut ui =
-            UserInterface::build(app.view(), self.layout_size(), cache, &mut self.renderer);
-        ui.draw(
-            &mut self.renderer,
-            &Theme::Dark,
-            &renderer::Style::default(),
-            cursor,
-        );
-        self.cache = ui.into_cache();
-        let rgba = self.renderer.screenshot(self.size(), 1.0, Color::BLACK);
-        self.blit_rgba(&rgba)
-    }
+    let screen = app.screen();
+    let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
+    let mut frame = FrameBuffer::new(screen);
+    let _ = app::draw(
+        app,
+        user_interface::Cache::new(),
+        &mut renderer,
+        &mut frame,
+        &mut |pixels, x0, y0, x1, y1| panel.blit_screen_region(pixels, x0, y0, x1, y1),
+        mouse::Cursor::Unavailable,
+        DamageSet::full(),
+    );
+    Ok(())
 }
 
 struct DisplayBrightness {
@@ -358,11 +325,4 @@ fn query_screen_resolution(device: &File) -> (u32, u32) {
     }
 
     (DEFAULT_WIDTH, DEFAULT_HEIGHT)
-}
-
-fn invalid_frame() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "framebuffer image does not match the panel geometry",
-    )
 }

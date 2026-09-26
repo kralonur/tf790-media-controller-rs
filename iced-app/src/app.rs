@@ -1,49 +1,565 @@
-use std::{
-    borrow::Cow,
-    io::{self, Cursor},
-    time::{Duration, Instant},
-};
+//! TF790 panel UI: layout, theming, damage tracking, and state handling.
+//
+// The layout and icon geometry is a direct port of the reference client, kept comparable
+// with it rather than restyled for lints.
+#![allow(clippy::manual_range_contains)]
+
+use std::{borrow::Cow, io, sync::OnceLock, time::Instant};
 
 use iced_renderer::Renderer;
-use iced_runtime::core::{Alignment, Color, Element, Font, Length};
-use iced_widget::{
-    Button, Column, Container, Row, Slider, Stack, Text, Theme,
-    image::{Handle, Image},
+use iced_runtime::{
+    core::{
+        Alignment, Color, Element, Font, Length, Point, Rectangle, Size, mouse,
+        renderer::{self},
+        widget::{self, Id},
+    },
+    user_interface::{self, UserInterface},
 };
-use media_client::ArtworkFrame;
-use media_model::{MediaState, PlaybackStatus, Track};
-use media_protocol::{ClientCommand, StateSnapshot};
-use png::{ColorType, Decoder, Limits, Transformations};
+use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Theme};
+use image::imageops::FilterType;
+use media_protocol::{ClientCommand, StateSnapshot as State};
 
-// Request artwork at the TF790 panel's square cover size.
+// The layout is authored against the TF790 panel's native geometry.
+const SCREEN_WIDTH: usize = 1600;
+const SCREEN_HEIGHT: usize = 600;
+// Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
-const ARTWORK_WIDTH: f32 = ARTWORK_SIZE as f32;
-const ARTWORK_HEIGHT: f32 = ARTWORK_SIZE as f32;
-const PRIMARY_BUTTON_SIZE: f32 = 100.0;
-const SECONDARY_BUTTON_SIZE: f32 = 86.0;
 // The seek slider uses one step per one-tenth of a percent.
 pub const SEEK_STEPS: u32 = 1000;
-// Clamp at five percent to keep the panel visibly lit.
-pub const MIN_BRIGHTNESS_PERCENT: u32 = 5;
-// Keep the popover clear of the lower-right transport and volume controls.
-const SETTINGS_BOTTOM_OFFSET: f32 = 144.0;
-// Settings popover dimensions tuned for the TF790 panel's 1600×600 layout.
-const SETTINGS_CARD_WIDTH: f32 = 390.0;
-const SETTINGS_CARD_HEIGHT: f32 = 152.0;
-const SETTINGS_TRANSPORT_HEIGHT: f32 = 32.0;
-const SETTINGS_USB_WIDTH: f32 = 78.0;
-const SETTINGS_WIFI_WIDTH: f32 = 86.0;
-// Expire unacknowledged seek and volume drafts after three seconds.
-const PENDING_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-// Position updates within 1.5 seconds count as acknowledged to tolerate network timing jitter.
-const SEEK_ACK_TOLERANCE: Duration = Duration::from_millis(1500);
 
-pub fn load_fonts() -> io::Result<()> {
-    iced_renderer::graphics::text::font_system()
-        .write()
-        .map_err(|_| io::Error::other("font system lock is poisoned"))?
-        .load_font(Cow::Borrowed(include_bytes!("../assets/NotoSans-Bold.ttf")));
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            width: SCREEN_WIDTH,
+            height: SCREEN_HEIGHT,
+        }
+    }
+}
+
+impl Screen {
+    pub fn size(self) -> Size {
+        Size::new(self.width as f32, self.height as f32)
+    }
+
+    pub fn rect(self) -> Rectangle {
+        Rectangle::new(Point::ORIGIN, self.size())
+    }
+
+    #[inline]
+    pub fn scale_x(self, px: f32) -> f32 {
+        (px * self.width as f32 / SCREEN_WIDTH as f32).round()
+    }
+
+    #[inline]
+    pub fn scale_y(self, px: f32) -> f32 {
+        (px * self.height as f32 / SCREEN_HEIGHT as f32).round()
+    }
+
+    pub fn artwork_width(self) -> f32 {
+        self.scale_y(372.0)
+    }
+
+    pub fn artwork_height(self) -> f32 {
+        self.scale_y(372.0)
+    }
+
+    pub fn primary_button_diameter(self) -> f32 {
+        self.scale_y(100.0)
+    }
+
+    pub fn secondary_button_diameter(self) -> f32 {
+        self.scale_y(86.0)
+    }
+
+    pub fn settings_card_width(self) -> f32 {
+        self.scale_x(390.0)
+    }
+
+    pub fn settings_card_height(self) -> f32 {
+        self.scale_y(152.0)
+    }
+
+    pub fn volume_panel_height(self) -> f32 {
+        self.scale_y(84.0)
+    }
+
+    pub fn control_button_height(self) -> f32 {
+        self.scale_y(52.0)
+    }
+
+    pub fn header_height(self) -> f32 {
+        self.scale_y(50.0)
+    }
+}
+
+const DAMAGE_INPUT: u16 = 1 << 0;
+const DAMAGE_HEADER: u16 = 1 << 1;
+const DAMAGE_DETAILS: u16 = 1 << 2;
+const DAMAGE_SEEK: u16 = 1 << 3;
+const DAMAGE_CONTROLS: u16 = 1 << 4;
+const DAMAGE_VOLUME: u16 = 1 << 5;
+const DAMAGE_FOOTER: u16 = 1 << 6;
+const DAMAGE_ARTWORK: u16 = 1 << 7;
+const DAMAGE_MUTE: u16 = 1 << 8;
+const DAMAGE_SETTINGS: u16 = 1 << 9;
+const DAMAGE_FULL: u16 = 1 << 10;
+const BRIGHTNESS_MIN_PERCENT: u32 = 5;
+
+// Semantic redraw reasons only; rectangles come from the current Iced layout.
+#[derive(Clone, Copy, Default)]
+pub struct DamageSet(pub(crate) u16);
+
+impl DamageSet {
+    pub fn full() -> Self {
+        Self(DAMAGE_FULL)
+    }
+
+    pub fn add(&mut self, area: u16) {
+        self.0 |= area;
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, area: u16) -> bool {
+        self.0 & area != 0
+    }
+
+    pub fn contains_seek(self) -> bool {
+        self.contains(DAMAGE_SEEK)
+    }
+
+    fn regions(
+        self,
+        previous: &LayoutBounds,
+        current: &LayoutBounds,
+        cursor: mouse::Cursor,
+        screen: Screen,
+    ) -> Vec<Rectangle> {
+        if self.contains(DAMAGE_FULL) {
+            return vec![screen.rect()];
+        }
+
+        let mut regions = Vec::new();
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_HEADER,
+            previous.header,
+            current.header,
+        );
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_ARTWORK,
+            previous.artwork,
+            current.artwork,
+        );
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_DETAILS,
+            previous.details,
+            current.details,
+        );
+        push_bounds(&mut regions, self, DAMAGE_SEEK, previous.seek, current.seek);
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_CONTROLS,
+            previous.controls,
+            current.controls,
+        );
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_VOLUME,
+            previous.volume,
+            current.volume,
+        );
+        push_bounds(&mut regions, self, DAMAGE_MUTE, previous.mute, current.mute);
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_SETTINGS,
+            previous.settings,
+            current.settings,
+        );
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_FOOTER,
+            previous.footer,
+            current.footer,
+        );
+
+        if self.contains(DAMAGE_INPUT)
+            && let mouse::Cursor::Available(point) = cursor
+            && let Some((id, current_rect)) = smallest_tagged(current, point)
+        {
+            // Repaint both the widget's previous and current rectangles, whatever it is.
+            if let Some((_, previous_rect)) = previous.tagged.iter().find(|(other, _)| other == id)
+            {
+                regions.push(*previous_rect);
+            }
+            regions.push(*current_rect);
+        }
+
+        merge_regions(regions, screen)
+    }
+}
+
+#[derive(Clone, Default)]
+struct LayoutBounds {
+    header: Option<Rectangle>,
+    artwork: Option<Rectangle>,
+    details: Option<Rectangle>,
+    seek: Option<Rectangle>,
+    controls: Option<Rectangle>,
+    volume: Option<Rectangle>,
+    mute: Option<Rectangle>,
+    settings: Option<Rectangle>,
+    footer: Option<Rectangle>,
+    // Every container the view tagged, so a pointer interaction repaints the widget it touched
+    // rather than the section that happens to contain it.
+    tagged: Vec<(Id, Rectangle)>,
+}
+
+impl widget::Operation for LayoutBounds {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        let Some(id) = id else { return };
+        self.tagged.push((id.clone(), bounds));
+        if id == &Id::new("tf790.header") {
+            self.header = Some(bounds);
+        } else if id == &Id::new("tf790.artwork") {
+            self.artwork = Some(bounds);
+        } else if id == &Id::new("tf790.details") {
+            self.details = Some(bounds);
+        } else if id == &Id::new("tf790.seek") {
+            self.seek = Some(bounds);
+        } else if id == &Id::new("tf790.controls") {
+            self.controls = Some(bounds);
+        } else if id == &Id::new("tf790.volume") {
+            self.volume = Some(bounds);
+        } else if id == &Id::new("tf790.mute") {
+            self.mute = Some(bounds);
+        } else if id == &Id::new("tf790.settings") {
+            self.settings = Some(bounds);
+        } else if id == &Id::new("tf790.footer") {
+            self.footer = Some(bounds);
+        }
+    }
+}
+
+fn smallest_tagged(layout: &LayoutBounds, point: Point) -> Option<(&Id, &Rectangle)> {
+    layout
+        .tagged
+        .iter()
+        .filter(|(_, rect)| rect.contains(point))
+        .min_by(|(_, left), (_, right)| left.area().total_cmp(&right.area()))
+        .map(|(id, rect)| (id, rect))
+}
+
+fn push_bounds(
+    regions: &mut Vec<Rectangle>,
+    damage: DamageSet,
+    area: u16,
+    previous: Option<Rectangle>,
+    current: Option<Rectangle>,
+) {
+    if damage.contains(area) {
+        regions.extend(previous);
+        regions.extend(current);
+    }
+}
+
+fn accent_damage() -> DamageSet {
+    let mut damage = DamageSet::default();
+    damage.add(
+        DAMAGE_HEADER
+            | DAMAGE_DETAILS
+            | DAMAGE_SEEK
+            | DAMAGE_CONTROLS
+            | DAMAGE_VOLUME
+            | DAMAGE_MUTE
+            | DAMAGE_SETTINGS,
+    );
+    damage
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportMode {
+    Usb,
+    Wifi,
+}
+
+impl TransportMode {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Usb => 0,
+            Self::Wifi => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Previous,
+    PlayPause,
+    Next,
+    SeekChanged(u32),
+    SeekReleased,
+    VolumeChanged(u32),
+    VolumeReleased,
+    Mute,
+    SelectNextPlayer,
+    ToggleSettings,
+    SelectTransport(TransportMode),
+    BrightnessChanged(u32),
+}
+
+#[derive(Clone, Copy)]
+struct PositionAnchor {
+    position_us: i64,
+    at: Instant,
+}
+
+struct PendingSeek {
+    position_us: i64,
+    track_id: String,
+    at: Instant,
+    previous_anchor: Option<PositionAnchor>,
+}
+
+struct PendingVolume {
+    percent: u32,
+    at: Instant,
+}
+
+pub struct App {
+    state: Option<State>,
+    connected: bool,
+    error: Option<String>,
+    seek_draft: Option<u32>,
+    seek_pending: Option<PendingSeek>,
+    volume_draft: Option<u32>,
+    volume_pending: Option<PendingVolume>,
+    position_anchor: Option<PositionAnchor>,
+    accent: Accent,
+    backdrop: BackdropColors,
+    background: Vec<u32>,
+    artwork: Option<(String, iced_runtime::core::image::Handle)>,
+    settings_open: bool,
+    transport: TransportMode,
+    available_transports: [bool; 2],
+    pending_transport: Option<TransportMode>,
+    brightness_percent: u32,
+    brightness_available: bool,
+    screen: Screen,
+}
+
+impl App {
+    pub fn new(
+        screen: Screen,
+        transport: TransportMode,
+        available_transports: [bool; 2],
+        brightness_percent: u32,
+        brightness_available: bool,
+    ) -> Self {
+        Self {
+            state: None,
+            connected: false,
+            error: None,
+            seek_draft: None,
+            seek_pending: None,
+            volume_draft: None,
+            volume_pending: None,
+            position_anchor: None,
+            accent: Accent::default(),
+            backdrop: BackdropColors::default(),
+            background: background_pixels(screen, BackdropColors::default()),
+            artwork: None,
+            settings_open: false,
+            transport,
+            available_transports,
+            pending_transport: None,
+            brightness_percent,
+            brightness_available,
+            screen,
+        }
+    }
+
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    pub fn state(&self) -> Option<&State> {
+        self.state.as_ref()
+    }
+
+    pub fn artwork_key(&self) -> Option<String> {
+        self.artwork.as_ref().map(|(key, _)| key.clone())
+    }
+
+    pub fn selected_transport(&self) -> TransportMode {
+        self.transport
+    }
+
+    pub fn take_pending_transport(&mut self) -> Option<TransportMode> {
+        self.pending_transport.take()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    pub fn brightness_available(&self) -> bool {
+        self.brightness_available
+    }
+
+    pub fn set_brightness(&mut self, percent: u32) {
+        self.brightness_percent = percent.clamp(BRIGHTNESS_MIN_PERCENT, 100);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.player.as_ref())
+            .is_some_and(|player| player.status == "Playing")
+    }
+
+    // Mirror the disconnected transition: drop optimistic state and repaint the status areas.
+    pub fn set_connected(&mut self, connected: bool) -> DamageSet {
+        let mut damage = DamageSet::default();
+        if connected {
+            self.connected = true;
+            return damage;
+        }
+        if self.connected {
+            damage.add(
+                DAMAGE_HEADER
+                    | DAMAGE_DETAILS
+                    | DAMAGE_SEEK
+                    | DAMAGE_CONTROLS
+                    | DAMAGE_VOLUME
+                    | DAMAGE_MUTE
+                    | DAMAGE_FOOTER,
+            );
+        }
+        self.connected = false;
+        self.seek_draft = None;
+        self.seek_pending = None;
+        self.volume_draft = None;
+        self.volume_pending = None;
+        self.position_anchor = None;
+        damage
+    }
+
+    pub fn set_error(&mut self, error: Option<String>) -> DamageSet {
+        let mut damage = DamageSet::default();
+        if self.error != error {
+            damage.add(DAMAGE_FOOTER);
+        }
+        if let Some(pending) = self.seek_pending.take() {
+            self.position_anchor = pending.previous_anchor;
+            damage.add(DAMAGE_SEEK);
+        }
+        if self.volume_pending.take().is_some() {
+            damage.add(DAMAGE_VOLUME);
+        }
+        self.error = error;
+        damage
+    }
+
+    pub fn expected_artwork_key(&self) -> Option<String> {
+        self.state
+            .as_ref()
+            .and_then(|state| state.player.as_ref())
+            .map(|player| format!("{}:{}", player.id, player.art_url.as_deref().unwrap_or("")))
+    }
+
+    pub fn clear_artwork(&mut self) -> DamageSet {
+        let mut damage = DamageSet::default();
+        if self.artwork.take().is_some() {
+            damage.add(DAMAGE_ARTWORK);
+        }
+        let accent_changed = self.accent != Accent::default();
+        self.accent = Accent::default();
+        if self.set_backdrop(BackdropColors::default()) {
+            damage.add(DAMAGE_FULL);
+        }
+        if accent_changed {
+            damage.merge(accent_damage());
+        }
+        damage
+    }
+
+    pub fn apply_artwork(&mut self, key: &str, bytes: Option<&[u8]>) -> DamageSet {
+        let mut damage = DamageSet::default();
+        if self.expected_artwork_key().as_deref() != Some(key) {
+            return damage;
+        }
+        // Re-applying the artwork already on screen would re-decode the image for no change.
+        if self.artwork_key().as_deref() == Some(key) {
+            return damage;
+        }
+        match bytes.and_then(|bytes| {
+            rounded_artwork(
+                bytes,
+                self.screen.artwork_width() as u32,
+                self.screen.artwork_height() as u32,
+            )
+        }) {
+            Some((handle, accent, backdrop)) => {
+                self.artwork = Some((key.to_owned(), handle));
+                let accent_changed = self.accent != accent;
+                self.accent = accent;
+                if self.set_backdrop(backdrop) {
+                    damage.add(DAMAGE_FULL);
+                }
+                if accent_changed {
+                    damage.merge(accent_damage());
+                }
+            }
+            None => {
+                self.artwork = None;
+                let accent_changed = self.accent != Accent::default();
+                self.accent = Accent::default();
+                if self.set_backdrop(BackdropColors::default()) {
+                    damage.add(DAMAGE_FULL);
+                }
+                if accent_changed {
+                    damage.merge(accent_damage());
+                }
+            }
+        }
+        damage.add(DAMAGE_ARTWORK);
+        damage
+    }
+}
+
+pub const MIN_BRIGHTNESS_PERCENT: u32 = BRIGHTNESS_MIN_PERCENT;
+
+fn label(text: impl Into<String>, size: u32) -> Text<'static, Theme, Renderer> {
+    Text::new(text.into())
+        .font(Font::with_name("Fira Sans"))
+        .size(size)
+        .color(Color::WHITE)
 }
 
 fn title_font() -> Font {
@@ -54,1024 +570,19 @@ fn title_font() -> Font {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransportMode {
-    Usb,
-    Wifi,
+pub fn load_fonts() -> io::Result<()> {
+    iced_renderer::graphics::text::font_system()
+        .write()
+        .map_err(|_| io::Error::other("font system lock is poisoned"))?
+        .load_font(Cow::Borrowed(include_bytes!("../assets/NotoSans-Bold.ttf")));
+    Ok(())
 }
 
-impl TransportMode {
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Usb => 0,
-            Self::Wifi => 1,
-        }
-    }
+fn color(r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgb8(r, g, b)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Message {
-    Previous,
-    PlayPause,
-    Next,
-    SeekChanged(u32),
-    SeekReleased,
-    VolumeChanged(u32),
-    VolumeReleased,
-    ToggleMute,
-    SelectNextPlayer,
-    ToggleSettings,
-    SelectTransport(TransportMode),
-    BrightnessChanged(u32),
-}
-
-#[derive(Clone, Copy)]
-struct PositionAnchor {
-    position: Duration,
-    at: Instant,
-}
-
-#[derive(Clone)]
-struct PendingSeek {
-    position: Duration,
-    track_id: String,
-    at: Instant,
-    previous_anchor: PositionAnchor,
-}
-
-#[derive(Clone, Copy)]
-struct PendingVolume {
-    percent: u32,
-    at: Instant,
-}
-
-pub struct App {
-    state: MediaState,
-    connected: bool,
-    position_anchor: PositionAnchor,
-    seek_draft: Option<u32>,
-    seek_draft_previous_anchor: Option<PositionAnchor>,
-    seek_pending: Option<PendingSeek>,
-    volume_draft: Option<u32>,
-    volume_pending: Option<PendingVolume>,
-    players: Vec<String>,
-    settings_open: bool,
-    transport: TransportMode,
-    available_transports: [bool; 2],
-    brightness_percent: u32,
-    brightness_available: bool,
-    accent: Accent,
-    player_id: Option<String>,
-    track_id: Option<String>,
-    artwork_key: Option<String>,
-    artwork: Option<Handle>,
-}
-
-impl App {
-    pub fn new(state: MediaState) -> Self {
-        let position_anchor = PositionAnchor {
-            position: state.position,
-            at: Instant::now(),
-        };
-        Self {
-            state,
-            connected: true,
-            position_anchor,
-            seek_draft: None,
-            seek_draft_previous_anchor: None,
-            seek_pending: None,
-            volume_draft: None,
-            volume_pending: None,
-            players: Vec::new(),
-            settings_open: false,
-            transport: TransportMode::Wifi,
-            available_transports: [false; 2],
-            brightness_percent: 100,
-            brightness_available: false,
-            accent: Accent::default(),
-            player_id: None,
-            track_id: None,
-            artwork_key: None,
-            artwork: None,
-        }
-    }
-
-    pub fn from_snapshot(snapshot: StateSnapshot) -> Self {
-        let (current_track, playback_status, position, player_id, track_id, artwork_key) =
-            match snapshot.player {
-                Some(player) => {
-                    let player_id = player.id;
-                    let track_id = player.track_id;
-                    let artwork_key = player.art_url;
-                    let status = match player.status.as_str() {
-                        "Playing" => PlaybackStatus::Playing,
-                        "Paused" => PlaybackStatus::Paused,
-                        _ => PlaybackStatus::Stopped,
-                    };
-                    let track = Track {
-                        title: player.title,
-                        artist: player.artist,
-                        album: player.album,
-                        duration: duration_from_microseconds(player.duration_us),
-                        can_seek: player.can_seek,
-                        can_previous: player.can_previous,
-                        can_next: player.can_next,
-                    };
-                    let position =
-                        duration_from_microseconds(player.position_us).unwrap_or_default();
-                    (
-                        Some(track),
-                        status,
-                        position,
-                        Some(player_id),
-                        track_id,
-                        artwork_key,
-                    )
-                }
-                None => (
-                    None,
-                    PlaybackStatus::Stopped,
-                    Duration::ZERO,
-                    None,
-                    None,
-                    None,
-                ),
-            };
-
-        let position_anchor = PositionAnchor {
-            position,
-            at: Instant::now(),
-        };
-        Self {
-            state: MediaState {
-                current_track,
-                playback_status,
-                position,
-                volume_percent: snapshot.volume,
-                muted: snapshot.muted,
-            },
-            connected: true,
-            position_anchor,
-            seek_draft: None,
-            seek_draft_previous_anchor: None,
-            seek_pending: None,
-            volume_draft: None,
-            volume_pending: None,
-            players: snapshot.players,
-            settings_open: false,
-            transport: TransportMode::Wifi,
-            available_transports: [false; 2],
-            brightness_percent: 100,
-            brightness_available: false,
-            accent: Accent::default(),
-            player_id,
-            track_id,
-            artwork_key,
-            artwork: None,
-        }
-    }
-
-    pub fn set_connected(&mut self, connected: bool) {
-        self.connected = connected;
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.connected
-    }
-
-    pub fn set_transports(&mut self, selected: TransportMode, available: [bool; 2]) {
-        self.transport = selected;
-        self.available_transports = available;
-    }
-
-    pub fn clear_media(&mut self) {
-        self.state = MediaState::default();
-        self.players.clear();
-        self.player_id = None;
-        self.track_id = None;
-        self.artwork_key = None;
-        self.artwork = None;
-        self.accent = Accent::default();
-        self.position_anchor = PositionAnchor {
-            position: Duration::ZERO,
-            at: Instant::now(),
-        };
-        self.seek_draft = None;
-        self.seek_draft_previous_anchor = None;
-        self.seek_pending = None;
-        self.volume_draft = None;
-        self.volume_pending = None;
-    }
-
-    pub fn apply_snapshot(&mut self, snapshot: StateSnapshot) {
-        let now = Instant::now();
-        let position_sync = snapshot.position_sync;
-        let server_position_available = snapshot
-            .player
-            .as_ref()
-            .and_then(|player| player.position_us)
-            .is_some();
-        let mut updated = Self::from_snapshot(snapshot);
-        let context_changed = self.player_id != updated.player_id
-            || self.track_id != updated.track_id
-            || self.state.playback_status != updated.state.playback_status;
-        let local_position = self.position_at(now);
-
-        updated.connected = self.connected;
-        updated.settings_open = self.settings_open;
-        updated.transport = self.transport;
-        updated.available_transports = self.available_transports;
-        updated.brightness_percent = self.brightness_percent;
-        updated.brightness_available = self.brightness_available;
-
-        if context_changed {
-            if !server_position_available {
-                updated.state.position = Duration::ZERO;
-                updated.position_anchor = PositionAnchor {
-                    position: Duration::ZERO,
-                    at: now,
-                };
-            }
-        } else if let Some(pending) = &self.seek_pending {
-            let expected = if updated.state.playback_status == PlaybackStatus::Playing {
-                pending
-                    .position
-                    .saturating_add(now.duration_since(pending.at))
-            } else {
-                pending.position
-            };
-            let acknowledged = updated.track_id.as_deref() != Some(pending.track_id.as_str())
-                || (server_position_available
-                    && duration_difference(updated.state.position, expected) <= SEEK_ACK_TOLERANCE);
-            if acknowledged {
-                updated.seek_pending = None;
-            } else {
-                updated.seek_pending = self.seek_pending.clone();
-                updated.position_anchor = self.position_anchor;
-            }
-        } else if let Some(draft) = self.seek_draft {
-            updated.seek_draft = Some(draft);
-            updated.seek_draft_previous_anchor = self.seek_draft_previous_anchor;
-            updated.state.position = self.state.position;
-            updated.position_anchor = self.position_anchor;
-        } else if !server_position_available
-            || (!position_sync
-                && duration_difference(updated.state.position, local_position)
-                    <= SEEK_ACK_TOLERANCE)
-        {
-            updated.state.position = local_position;
-            updated.position_anchor = PositionAnchor {
-                position: local_position,
-                at: now,
-            };
-        }
-
-        updated.volume_draft = self.volume_draft;
-        updated.volume_pending = self.volume_pending.filter(|pending| {
-            now.duration_since(pending.at) < PENDING_COMMAND_TIMEOUT
-                && updated.state.volume_percent.abs_diff(pending.percent) > 1
-        });
-        if updated.artwork_key == self.artwork_key {
-            updated.artwork = self.artwork.clone();
-            updated.accent = self.accent;
-        }
-        *self = updated;
-    }
-
-    pub fn expire_pending(&mut self, now: Instant) -> bool {
-        let mut changed = false;
-        if self
-            .seek_pending
-            .as_ref()
-            .is_some_and(|pending| now.duration_since(pending.at) >= PENDING_COMMAND_TIMEOUT)
-        {
-            if let Some(pending) = self.seek_pending.take() {
-                self.position_anchor = pending.previous_anchor;
-                self.state.position = pending.previous_anchor.position;
-            }
-            changed = true;
-        }
-        if self
-            .volume_pending
-            .is_some_and(|pending| now.duration_since(pending.at) >= PENDING_COMMAND_TIMEOUT)
-        {
-            self.volume_pending = None;
-            changed = true;
-        }
-        changed
-    }
-
-    pub fn selected_transport(&self) -> TransportMode {
-        self.transport
-    }
-
-    pub fn set_brightness(&mut self, brightness_percent: Option<u32>) {
-        self.brightness_available = brightness_percent.is_some();
-        if let Some(percent) = brightness_percent {
-            self.brightness_percent = percent.clamp(MIN_BRIGHTNESS_PERCENT, 100);
-        }
-    }
-
-    pub fn brightness_available(&self) -> bool {
-        self.brightness_available
-    }
-
-    pub fn is_playing(&self) -> bool {
-        self.connected && self.state.playback_status == PlaybackStatus::Playing
-    }
-
-    fn position_at(&self, now: Instant) -> Duration {
-        let anchor = self
-            .seek_pending
-            .as_ref()
-            .map_or(self.position_anchor, |pending| PositionAnchor {
-                position: pending.position,
-                at: pending.at,
-            });
-        let position = if self.state.playback_status == PlaybackStatus::Playing {
-            anchor
-                .position
-                .saturating_add(now.duration_since(anchor.at))
-        } else {
-            anchor.position
-        };
-        self.state
-            .current_track
-            .as_ref()
-            .and_then(|track| track.duration)
-            .map(|duration| position.min(duration))
-            .unwrap_or(position)
-    }
-
-    fn volume_percent(&self) -> u32 {
-        self.volume_draft
-            .or_else(|| self.volume_pending.map(|pending| pending.percent))
-            .unwrap_or(self.state.volume_percent)
-            .min(100)
-    }
-
-    pub fn apply_artwork(&mut self, frame: ArtworkFrame) -> bool {
-        if self.artwork_key.as_deref() != Some(frame.key.as_str()) {
-            return false;
-        }
-        let Some((artwork, accent)) = rounded_artwork(&frame.bytes) else {
-            return false;
-        };
-        self.artwork = Some(artwork);
-        self.accent = accent;
-        true
-    }
-
-    pub fn command_for(&self, message: Message) -> Option<ClientCommand> {
-        if !self.connected {
-            return None;
-        }
-
-        match message {
-            Message::VolumeChanged(percent) => Some(ClientCommand::Volume {
-                percent: percent.min(100),
-            }),
-            Message::VolumeReleased => Some(ClientCommand::Volume {
-                percent: self
-                    .volume_draft
-                    .unwrap_or(self.state.volume_percent)
-                    .min(100),
-            }),
-            Message::ToggleMute => Some(ClientCommand::Mute {
-                muted: !self.state.muted,
-            }),
-            Message::SelectNextPlayer => {
-                if self.players.len() < 2 {
-                    return None;
-                }
-                let current = self.player_id.as_deref();
-                let index = self
-                    .players
-                    .iter()
-                    .position(|player| Some(player.as_str()) == current)
-                    .unwrap_or(0);
-                Some(ClientCommand::Select {
-                    id: self.players[(index + 1) % self.players.len()].clone(),
-                })
-            }
-            Message::ToggleSettings
-            | Message::SelectTransport(_)
-            | Message::BrightnessChanged(_) => None,
-            Message::Previous => {
-                let track = self.state.current_track.as_ref()?;
-                if !track.can_previous {
-                    return None;
-                }
-                Some(ClientCommand::Previous {
-                    player_id: self.player_id.as_ref()?.clone(),
-                })
-            }
-            Message::PlayPause => Some(ClientCommand::PlayPause {
-                player_id: self.player_id.as_ref()?.clone(),
-            }),
-            Message::Next => {
-                let track = self.state.current_track.as_ref()?;
-                if !track.can_next {
-                    return None;
-                }
-                Some(ClientCommand::Next {
-                    player_id: self.player_id.as_ref()?.clone(),
-                })
-            }
-            Message::SeekReleased => {
-                let duration = self.state.current_track.as_ref()?.duration?;
-                let value = self.seek_draft.unwrap_or_else(|| {
-                    progress_value(self.position_at(Instant::now()), Some(duration))
-                });
-                self.command_for(Message::SeekChanged(value))
-            }
-            Message::SeekChanged(value) => {
-                let track = self.state.current_track.as_ref()?;
-                if !track.can_seek {
-                    return None;
-                }
-                let duration = track.duration.filter(|duration| !duration.is_zero())?;
-                let player_id = self.player_id.as_ref()?.clone();
-                let track_id = self.track_id.as_ref()?.clone();
-                let position_us = duration
-                    .as_micros()
-                    .checked_mul(u128::from(value.min(SEEK_STEPS)))?
-                    / u128::from(SEEK_STEPS);
-                Some(ClientCommand::Seek {
-                    player_id,
-                    track_id,
-                    position_us: i64::try_from(position_us).ok()?,
-                })
-            }
-        }
-    }
-
-    pub fn apply_local_message(&mut self, message: Message) {
-        match message {
-            Message::SeekChanged(value) => {
-                let value = value.min(SEEK_STEPS);
-                if let Some(track) = self.state.current_track.as_ref()
-                    && track.can_seek
-                    && let Some(duration) = track.duration.filter(|duration| !duration.is_zero())
-                {
-                    if let Some(pending) = self.seek_pending.take() {
-                        self.position_anchor = pending.previous_anchor;
-                    }
-                    if self.seek_draft.is_none() {
-                        self.seek_draft_previous_anchor = Some(self.position_anchor);
-                    }
-                    let position = duration.mul_f64(f64::from(value) / f64::from(SEEK_STEPS));
-                    let now = Instant::now();
-                    self.seek_draft = Some(value);
-                    self.state.position = position;
-                    self.position_anchor = PositionAnchor { position, at: now };
-                }
-            }
-            Message::SeekReleased => {
-                if let Some(value) = self.seek_draft.take() {
-                    let previous_anchor = self
-                        .seek_draft_previous_anchor
-                        .take()
-                        .unwrap_or(self.position_anchor);
-                    if let (Some(track), Some(track_id)) =
-                        (self.state.current_track.as_ref(), self.track_id.as_ref())
-                        && let Some(duration) =
-                            track.duration.filter(|duration| !duration.is_zero())
-                    {
-                        let position = duration.mul_f64(f64::from(value) / f64::from(SEEK_STEPS));
-                        let now = Instant::now();
-                        self.state.position = position;
-                        self.position_anchor = PositionAnchor { position, at: now };
-                        self.seek_pending = Some(PendingSeek {
-                            position,
-                            track_id: track_id.clone(),
-                            at: now,
-                            previous_anchor,
-                        });
-                    }
-                }
-            }
-            Message::VolumeChanged(value) => {
-                self.volume_draft = Some(value.min(100));
-                self.volume_pending = None;
-            }
-            Message::VolumeReleased => {
-                if let Some(percent) = self.volume_draft.take() {
-                    self.volume_pending = Some(PendingVolume {
-                        percent,
-                        at: Instant::now(),
-                    });
-                }
-            }
-            Message::ToggleMute => {
-                self.state.muted = !self.state.muted;
-            }
-            Message::PlayPause => {
-                let now = Instant::now();
-                let position = self.position_at(now);
-                self.state.position = position;
-                self.position_anchor = PositionAnchor { position, at: now };
-                if let Some(pending) = self.seek_pending.as_mut() {
-                    pending.position = position;
-                    pending.at = now;
-                }
-                self.state.playback_status = match self.state.playback_status {
-                    PlaybackStatus::Playing => PlaybackStatus::Paused,
-                    PlaybackStatus::Paused | PlaybackStatus::Stopped => PlaybackStatus::Playing,
-                };
-            }
-            Message::ToggleSettings => self.settings_open = !self.settings_open,
-            Message::SelectTransport(transport) => self.transport = transport,
-            Message::BrightnessChanged(percent) => {
-                self.brightness_percent = percent.clamp(MIN_BRIGHTNESS_PERCENT, 100);
-            }
-            Message::Previous | Message::Next | Message::SelectNextPlayer => {}
-        }
-    }
-
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
-        let accent = self.accent;
-        let accent_color = accent.color_at(0.78);
-        let track = self.state.current_track.as_ref();
-        let status = if track.is_none() {
-            "WAITING FOR MEDIA"
-        } else {
-            match self.state.playback_status {
-                PlaybackStatus::Playing => "PLAYING",
-                PlaybackStatus::Paused => "PAUSED",
-                PlaybackStatus::Stopped => "STOPPED",
-            }
-        };
-        let title = shortened(
-            track
-                .map(|track| track.title.as_str())
-                .unwrap_or("Nothing playing"),
-            36,
-        );
-        let artist = shortened(
-            track
-                .map(|track| track.artist.as_str())
-                .unwrap_or("Open a player on your PC"),
-            50,
-        );
-        let album = track
-            .and_then(|track| track.album.as_deref())
-            .map(|album| shortened(album, 50));
-        let duration = track.and_then(|track| track.duration);
-        let position = self.position_at(Instant::now());
-        let seek_enabled = self.connected
-            && track.is_some_and(|track| track.can_seek)
-            && self.track_id.is_some()
-            && duration.is_some_and(|duration| !duration.is_zero());
-        let progress_value = self
-            .seek_draft
-            .unwrap_or_else(|| progress_value(position, duration));
-        let volume = self.volume_percent();
-        let volume_enabled = self.connected;
-
-        let player_name = self
-            .player_id
-            .as_deref()
-            .map(|id| id.rsplit('.').next().unwrap_or("Player"))
-            .unwrap_or("NO PLAYER");
-        let player_selector: Element<'_, Message, Theme, Renderer> = if self.players.len() > 1 {
-            control_button(
-                format!("{player_name} ▾"),
-                false,
-                self.connected,
-                Some(Message::SelectNextPlayer),
-                accent,
-            )
-            .into()
-        } else {
-            secondary(player_name, 18).into()
-        };
-        let header = Row::new()
-            .spacing(20)
-            .align_y(Alignment::Center)
-            .push(label("TF / MEDIA", 28, accent_color))
-            .push(secondary("DESKTOP REMOTE", 18))
-            .push(player_selector)
-            .push(Container::new("").width(Length::Fill))
-            .push(secondary(
-                if self.connected { "ONLINE" } else { "OFFLINE" },
-                18,
-            ));
-
-        let artwork_content: Element<'_, Message, Theme, Renderer> = match &self.artwork {
-            Some(handle) => Image::new(handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            None => Column::new()
-                .spacing(16)
-                .align_x(Alignment::Center)
-                .push(secondary("NO ARTWORK", 20))
-                .push(
-                    Container::new(label("TF", 108, accent_color))
-                        .center_x(Length::Fill)
-                        .height(Length::Fixed(180.0)),
-                )
-                .push(secondary("MEDIA / REMOTE", 21))
-                .into(),
-        };
-        let artwork = card(artwork_content)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .padding(25)
-            .width(Length::Fixed(ARTWORK_WIDTH))
-            .height(Length::Fixed(ARTWORK_HEIGHT));
-
-        let progress = Row::new()
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .push(secondary(format_time(position), 18))
-            .push(
-                Slider::new(0..=SEEK_STEPS, progress_value, Message::SeekChanged)
-                    .on_release(Message::SeekReleased)
-                    .style(move |_, _| slider_appearance(seek_enabled, accent))
-                    .width(Length::Fill)
-                    .height(32),
-            )
-            .push(secondary(
-                duration
-                    .map(format_time)
-                    .unwrap_or_else(|| "--:--".to_owned()),
-                18,
-            ));
-
-        let controls = Row::new()
-            .spacing(22)
-            .align_y(Alignment::Center)
-            .push(control_button(
-                "PREVIOUS",
-                false,
-                self.connected && track.is_some_and(|track| track.can_previous),
-                Some(Message::Previous),
-                accent,
-            ))
-            .push(control_button(
-                match self.state.playback_status {
-                    PlaybackStatus::Playing => "PAUSE",
-                    PlaybackStatus::Paused | PlaybackStatus::Stopped => "PLAY",
-                },
-                true,
-                self.connected && track.is_some(),
-                Some(Message::PlayPause),
-                accent,
-            ))
-            .push(control_button(
-                "NEXT",
-                false,
-                self.connected && track.is_some_and(|track| track.can_next),
-                Some(Message::Next),
-                accent,
-            ));
-
-        let mut details = Column::new()
-            .spacing(4)
-            .width(Length::Fill)
-            .height(Length::Fixed(ARTWORK_HEIGHT))
-            .push(label(status, 18, accent_color))
-            .push(
-                Text::new(title)
-                    .font(title_font())
-                    .size(52)
-                    .color(Color::WHITE),
-            )
-            .push(secondary(artist, 29));
-        if let Some(album) = album {
-            details = details.push(secondary(album, 22));
-        }
-        details = details
-            .push(Container::new("").height(Length::Fill))
-            .push(Container::new(controls).center_x(Length::Fill))
-            .push(Container::new("").height(Length::Fixed(14.0)))
-            .push(progress);
-
-        let main = Row::new()
-            .spacing(40)
-            .align_y(Alignment::Start)
-            .push(artwork)
-            .push(details);
-
-        let volume_panel = card(
-            Row::new()
-                .spacing(18)
-                .align_y(Alignment::Center)
-                .push(secondary("PC VOLUME", 18))
-                .push(label(format!("{volume}%"), 28, accent_color))
-                .push(
-                    Slider::new(0..=100, volume, Message::VolumeChanged)
-                        .on_release(Message::VolumeReleased)
-                        .style(move |_, _| slider_appearance(volume_enabled, accent))
-                        .width(Length::Fill)
-                        .height(40),
-                )
-                .push(control_button(
-                    if self.state.muted { "UNMUTE" } else { "MUTE" },
-                    false,
-                    self.connected,
-                    Some(Message::ToggleMute),
-                    accent,
-                ))
-                .push(control_button(
-                    "SETTINGS",
-                    false,
-                    true,
-                    Some(Message::ToggleSettings),
-                    accent,
-                )),
-        )
-        .padding([10, 24])
-        .width(Length::Fill)
-        .height(Length::Fixed(84.0));
-
-        let base = Container::new(
-            Column::new()
-                .spacing(22)
-                .push(header)
-                .push(main)
-                .push(volume_panel),
-        )
-        .padding(32)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| {
-            iced_widget::container::Style::default().background(
-                iced_runtime::core::gradient::Linear::new(0.0)
-                    .add_stop(0.0, color(12, 20, 29))
-                    .add_stop(1.0, color(15, 25, 37)),
-            )
-        });
-
-        if self.settings_open {
-            let brightness = Row::new()
-                .align_y(Alignment::Center)
-                .push(secondary("DISPLAY BRIGHTNESS", 18).width(Length::Fill))
-                .push(label(
-                    format!("{}%", self.brightness_percent),
-                    24,
-                    accent_color,
-                ));
-            let brightness_available = self.brightness_available;
-            let brightness_slider = Slider::new(
-                MIN_BRIGHTNESS_PERCENT..=100,
-                self.brightness_percent,
-                Message::BrightnessChanged,
-            )
-            .style(move |_, _| slider_appearance(brightness_available, accent))
-            .width(Length::Fill)
-            .height(32);
-            let transport_row = Row::new()
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .push(secondary("CONNECTION", 15).width(Length::Fill))
-                .push(settings_transport_button(
-                    "USB",
-                    SETTINGS_USB_WIDTH,
-                    self.transport == TransportMode::Usb,
-                    self.available_transports[TransportMode::Usb.index()],
-                    Message::SelectTransport(TransportMode::Usb),
-                    accent,
-                ))
-                .push(settings_transport_button(
-                    "WI-FI",
-                    SETTINGS_WIFI_WIDTH,
-                    self.transport == TransportMode::Wifi,
-                    self.available_transports[TransportMode::Wifi.index()],
-                    Message::SelectTransport(TransportMode::Wifi),
-                    accent,
-                ));
-            let settings = card(
-                Column::new()
-                    .spacing(10)
-                    .push(brightness)
-                    .push(brightness_slider)
-                    .push(transport_row),
-            )
-            .padding(18)
-            .width(Length::Fixed(SETTINGS_CARD_WIDTH))
-            .height(Length::Fixed(SETTINGS_CARD_HEIGHT));
-            let overlay = Container::new(settings)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(iced_runtime::core::alignment::Horizontal::Right)
-                .align_y(iced_runtime::core::alignment::Vertical::Bottom)
-                .padding(iced_runtime::core::Padding {
-                    top: 0.0,
-                    bottom: SETTINGS_BOTTOM_OFFSET,
-                    left: 0.0,
-                    right: 32.0,
-                });
-            Stack::new()
-                .push(base)
-                .push(overlay)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            base.into()
-        }
-    }
-}
-
-fn label(text: impl Into<String>, size: u32, text_color: Color) -> Text<'static, Theme, Renderer> {
-    Text::new(text.into())
-        .font(Font::with_name("Fira Sans"))
-        .size(size)
-        .color(text_color)
-}
-
-fn secondary(text: impl Into<String>, size: u32) -> Text<'static, Theme, Renderer> {
-    label(text, size, color(158, 173, 185))
-}
-
-fn card<'a>(
-    content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Container<'a, Message, Theme, Renderer> {
-    Container::new(content).style(|_| {
-        iced_widget::container::Style::default()
-            .background(
-                iced_runtime::core::gradient::Linear::new(0.0)
-                    .add_stop(0.0, color(27, 42, 57))
-                    .add_stop(1.0, color(22, 36, 52)),
-            )
-            .border(
-                iced_runtime::core::border::rounded(22)
-                    .color(color(53, 73, 96))
-                    .width(1),
-            )
-    })
-}
-
-fn control_button(
-    text: impl Into<String>,
-    primary: bool,
-    enabled: bool,
-    message: Option<Message>,
-    accent: Accent,
-) -> Button<'static, Message, Theme, Renderer> {
-    let size = if primary {
-        PRIMARY_BUTTON_SIZE
-    } else {
-        SECONDARY_BUTTON_SIZE
-    };
-    let button = Button::new(
-        Container::new(label(text, 16, Color::WHITE))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-    )
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
-    .padding(0)
-    .style(move |_, status| {
-        use iced_widget::button;
-        let pressed = matches!(status, button::Status::Pressed);
-        let fill = if !enabled {
-            color(38, 48, 56)
-        } else if primary {
-            accent.color_at(if pressed { 0.64 } else { 0.82 })
-        } else {
-            color(if pressed { 48 } else { 29 }, 47, 71)
-        };
-        button::Style {
-            background: Some(fill.into()),
-            text_color: if !enabled {
-                color(122, 134, 141)
-            } else if primary {
-                color(14, 31, 30)
-            } else {
-                Color::WHITE
-            },
-            border: iced_runtime::core::border::rounded(size / 2.0)
-                .color(if primary {
-                    accent.color_at(0.86)
-                } else {
-                    color(82, 107, 132)
-                })
-                .width(1),
-            ..button::Style::default()
-        }
-    });
-
-    match (enabled, message) {
-        (true, Some(message)) => button.on_press(message),
-        _ => button,
-    }
-}
-
-fn settings_transport_button(
-    text: &'static str,
-    width: f32,
-    selected: bool,
-    enabled: bool,
-    message: Message,
-    accent: Accent,
-) -> Button<'static, Message, Theme, Renderer> {
-    let button = Button::new(
-        Text::new(text)
-            .font(Font::with_name("Fira Sans"))
-            .size(14)
-            .color(if enabled {
-                Color::WHITE
-            } else {
-                color(122, 134, 141)
-            }),
-    )
-    .width(Length::Fixed(width))
-    .height(Length::Fixed(SETTINGS_TRANSPORT_HEIGHT))
-    .padding(0)
-    .style(move |_, status| {
-        use iced_widget::button;
-        let background = if !enabled {
-            color(38, 48, 56)
-        } else if selected {
-            accent.color_at(0.36)
-        } else if matches!(status, button::Status::Pressed) {
-            color(48, 62, 73)
-        } else {
-            color(29, 47, 71)
-        };
-        button::Style {
-            background: Some(background.into()),
-            text_color: if selected && enabled {
-                color(14, 31, 30)
-            } else if enabled {
-                Color::WHITE
-            } else {
-                color(122, 134, 141)
-            },
-            border: iced_runtime::core::border::rounded(SETTINGS_TRANSPORT_HEIGHT / 2.0)
-                .color(if selected && enabled {
-                    accent.color_at(0.52)
-                } else {
-                    color(82, 107, 132)
-                })
-                .width(1),
-            ..button::Style::default()
-        }
-    });
-    if enabled {
-        button.on_press(message)
-    } else {
-        button
-    }
-}
-
-fn slider_appearance(enabled: bool, dynamic_accent: Accent) -> iced_widget::slider::Style {
-    let accent = if enabled {
-        dynamic_accent.color_at(0.76)
-    } else {
-        color(84, 99, 107)
-    };
-    iced_widget::slider::Style {
-        rail: iced_widget::slider::Rail {
-            backgrounds: (accent.into(), color(57, 71, 79).into()),
-            width: 7.0,
-            border: iced_runtime::core::border::rounded(4),
-        },
-        handle: iced_widget::slider::Handle {
-            shape: iced_widget::slider::HandleShape::Circle { radius: 13.0 },
-            background: accent.into(),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        },
-    }
-}
-
-fn duration_difference(left: Duration, right: Duration) -> Duration {
-    left.abs_diff(right)
-}
-
-fn progress_value(position: Duration, duration: Option<Duration>) -> u32 {
-    let Some(duration) = duration.filter(|duration| !duration.is_zero()) else {
-        return 0;
-    };
-    ((position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) * f64::from(SEEK_STEPS))
-        .round() as u32
-}
-
-fn duration_from_microseconds(value: Option<i64>) -> Option<Duration> {
-    value
-        .and_then(|microseconds| u64::try_from(microseconds).ok())
-        .map(Duration::from_micros)
-}
-
-fn shortened(text: &str, max: usize) -> String {
-    if text.chars().count() > max {
-        format!("{}…", text.chars().take(max - 1).collect::<String>())
-    } else {
-        text.to_owned()
-    }
-}
-
-fn format_time(time: Duration) -> String {
-    let seconds = time.as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Accent {
     hue: f32,
     saturation: f32,
@@ -1092,86 +603,61 @@ impl Accent {
         saturation: 0.0,
     };
 
-    fn from_rgba(pixels: &[u8], width: usize, height: usize) -> Self {
-        // 24 buckets distribute dominant artwork colors across 15-degree hue intervals.
-        const HUE_BIN_COUNT: usize = 24;
-        // Sample a small fixed grid to bound artwork color-analysis cost.
-        const SAMPLE_SIZE: usize = 48;
-        // Ignore transparent and nearly gray pixels when choosing an artwork accent.
-        const MIN_ALPHA: f32 = 0.2;
-        const MIN_SATURATION: f32 = 0.10;
-        // Avoid artwork colors that are nearly black or white.
-        const MIN_LIGHTNESS: f32 = 0.06;
-        const MAX_LIGHTNESS: f32 = 0.97;
-        // A winning hue below this aggregate weight is treated as having no reliable accent.
-        const MIN_ACCENT_WEIGHT: f32 = 1.0;
-        // Limit artwork accents to a range that preserves text contrast.
-        const MIN_ACCENT_SATURATION: f32 = 0.48;
-        const MAX_ACCENT_SATURATION: f32 = 0.75;
+    fn from_image(image: &image::DynamicImage) -> Self {
+        const BINS: usize = 24;
+        let sample = image.thumbnail(48, 48).to_rgba8();
+        let mut weights = [0.0_f32; BINS];
+        let mut hue_sums = [0.0_f32; BINS];
+        let mut saturation_sums = [0.0_f32; BINS];
 
-        let mut weights = [0.0_f32; HUE_BIN_COUNT];
-        let mut hue_sums = [0.0_f32; HUE_BIN_COUNT];
-        let mut saturation_sums = [0.0_f32; HUE_BIN_COUNT];
-
-        for sample_y in 0..SAMPLE_SIZE {
-            for sample_x in 0..SAMPLE_SIZE {
-                let x = sample_x * width / SAMPLE_SIZE;
-                let y = sample_y * height / SAMPLE_SIZE;
-                let offset = (y * width + x) * 4;
-                let alpha = f32::from(pixels[offset + 3]) / 255.0;
-                if alpha < MIN_ALPHA {
-                    continue;
-                }
-                let r = f32::from(pixels[offset]) / 255.0;
-                let g = f32::from(pixels[offset + 1]) / 255.0;
-                let b = f32::from(pixels[offset + 2]) / 255.0;
-                let max = r.max(g).max(b);
-                let min = r.min(g).min(b);
-                let delta = max - min;
-                let lightness = (max + min) / 2.0;
-                let saturation = if delta == 0.0 {
-                    0.0
-                } else {
-                    delta / (1.0 - (2.0 * lightness - 1.0).abs())
-                };
-                if saturation < MIN_SATURATION
-                    || lightness < MIN_LIGHTNESS
-                    || lightness > MAX_LIGHTNESS
-                {
-                    continue;
-                }
-
-                let mut hue = if max == r {
-                    60.0 * ((g - b) / delta).rem_euclid(6.0)
-                } else if max == g {
-                    60.0 * ((b - r) / delta + 2.0)
-                } else {
-                    60.0 * ((r - g) / delta + 4.0)
-                };
-                if hue < 0.0 {
-                    hue += 360.0;
-                }
-                let bin_width = 360.0 / HUE_BIN_COUNT as f32;
-                let index = ((hue / bin_width) as usize).min(HUE_BIN_COUNT - 1);
-                let weight = saturation * alpha;
-                weights[index] += weight;
-                hue_sums[index] += hue * weight;
-                saturation_sums[index] += saturation * weight;
+        for pixel in sample.pixels() {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            if alpha < 0.2 {
+                continue;
             }
+            let r = f32::from(pixel[0]) / 255.0;
+            let g = f32::from(pixel[1]) / 255.0;
+            let b = f32::from(pixel[2]) / 255.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let delta = max - min;
+            let lightness = (max + min) / 2.0;
+            let saturation = if delta == 0.0 {
+                0.0
+            } else {
+                delta / (1.0 - (2.0 * lightness - 1.0).abs())
+            };
+            if saturation < 0.10 || lightness < 0.06 || lightness > 0.97 {
+                continue;
+            }
+
+            let mut hue = if max == r {
+                60.0 * ((g - b) / delta).rem_euclid(6.0)
+            } else if max == g {
+                60.0 * ((b - r) / delta + 2.0)
+            } else {
+                60.0 * ((r - g) / delta + 4.0)
+            };
+            if hue < 0.0 {
+                hue += 360.0;
+            }
+            let index = ((hue / 15.0) as usize).min(BINS - 1);
+            let weight = saturation * alpha;
+            weights[index] += weight;
+            hue_sums[index] += hue * weight;
+            saturation_sums[index] += saturation * weight;
         }
 
-        let Some(index) = (0..HUE_BIN_COUNT).max_by(|a, b| weights[*a].total_cmp(&weights[*b]))
-        else {
+        let Some(index) = (0..BINS).max_by(|a, b| weights[*a].total_cmp(&weights[*b])) else {
             return Self::NEUTRAL;
         };
         let weight = weights[index];
-        if weight < MIN_ACCENT_WEIGHT {
+        if weight < 1.0 {
             return Self::NEUTRAL;
         }
         Self {
             hue: hue_sums[index] / weight,
-            saturation: (saturation_sums[index] / weight)
-                .clamp(MIN_ACCENT_SATURATION, MAX_ACCENT_SATURATION),
+            saturation: (saturation_sums[index] / weight).clamp(0.48, 0.75),
         }
     }
 
@@ -1196,90 +682,1548 @@ impl Accent {
     }
 }
 
-fn rounded_artwork(bytes: &[u8]) -> Option<(Handle, Accent)> {
-    // The maximum decoded RGBA image bounds memory if a peer sends an oversized PNG.
-    const MAX_ARTWORK_DECODED_BYTES: usize = 16 * 1024 * 1024;
-    // Scale the 26-pixel radius from the cover's 338-pixel design size.
-    const ARTWORK_CORNER_RADIUS_RATIO: f32 = 26.0 / 338.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BackdropColors {
+    left: [u8; 3],
+    top: [u8; 3],
+    lower: [u8; 3],
+}
 
-    let mut decoder = Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
-    decoder.set_limits(Limits {
-        bytes: MAX_ARTWORK_DECODED_BYTES,
+impl Default for BackdropColors {
+    fn default() -> Self {
+        Self {
+            left: [185, 50, 56],
+            top: [175, 100, 32],
+            lower: [170, 115, 35],
+        }
+    }
+}
+
+impl BackdropColors {
+    fn from_image(image: &image::DynamicImage) -> Self {
+        let sample = image.resize_exact(24, 24, FilterType::Triangle).to_rgba8();
+        let region = |x0, x1, y0, y1| {
+            let mut sum = [0.0_f32; 3];
+            let mut total = 0.0_f32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let pixel = sample.get_pixel(x, y).0;
+                    let max = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let min = pixel[0].min(pixel[1]).min(pixel[2]);
+                    let weight = f32::from(pixel[3]) / 255.0 * f32::from(max) / 255.0
+                        * (0.1 + (f32::from(max - min) / 255.0).powi(2) * 2.0);
+                    total += weight;
+                    for channel in 0..3 {
+                        sum[channel] += f32::from(pixel[channel]) * weight;
+                    }
+                }
+            }
+            if total < 0.01 {
+                [75, 88, 105]
+            } else {
+                sum.map(|channel| (channel / total).round() as u8)
+            }
+        };
+        Self {
+            left: region(0, 12, 0, 24),
+            top: region(0, 24, 0, 12),
+            lower: region(0, 24, 12, 24),
+        }
+    }
+}
+
+fn secondary(text: impl Into<String>, size: u32) -> Text<'static, Theme, Renderer> {
+    label(text, size).color(color(158, 173, 185))
+}
+
+fn card<'a>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer> {
+    Container::new(content).style(|_| {
+        iced_widget::container::Style::default()
+            .background(
+                iced_runtime::core::gradient::Linear::new(0.0)
+                    .add_stop(0.0, color(23, 39, 57))
+                    .add_stop(1.0, color(16, 31, 50)),
+            )
+            .border(
+                iced_runtime::core::border::rounded(22)
+                    .color(color(53, 73, 96))
+                    .width(1),
+            )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control(
+    text: impl Into<String>,
+    size: u32,
+    width: f32,
+    height: f32,
+    primary: bool,
+    selected: bool,
+    icon: Option<TransportIcon>,
+    accent: Accent,
+    message: Option<Message>,
+) -> Button<'static, Message, Theme, Renderer> {
+    let enabled = message.is_some();
+    let mut content = Row::new().spacing(10).align_y(Alignment::Center);
+    if let Some(icon) = icon {
+        content = content.push(
+            Image::new(transport_icon(icon, !enabled))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(32.0)),
+        );
+    }
+    let b = Button::new(
+        Container::new(
+            content.push(
+                Text::new(text.into())
+                    .font(Font::with_name("Fira Sans"))
+                    .size(size),
+            ),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(height))
+    .padding(0)
+    .style(move |_, status| {
+        use iced_widget::button;
+        let disabled = !enabled;
+        let pressed = matches!(status, button::Status::Pressed);
+        let background = if disabled {
+            color(38, 48, 56)
+        } else if primary {
+            accent.color_at(if pressed { 0.56 } else { 0.72 })
+        } else if selected {
+            accent.color_at(if pressed { 0.28 } else { 0.36 })
+        } else if pressed {
+            color(48, 62, 73)
+        } else {
+            color(29, 47, 71)
+        };
+        let pill = icon.is_some() && !primary;
+        button::Style {
+            background: Some(if pill && !selected && !disabled {
+                iced_runtime::core::gradient::Linear::new(0.0)
+                    .add_stop(
+                        0.0,
+                        Color {
+                            a: 0.72,
+                            ..background
+                        },
+                    )
+                    .add_stop(
+                        1.0,
+                        Color {
+                            a: 0.52,
+                            ..color(20, 39, 65)
+                        },
+                    )
+                    .into()
+            } else {
+                background.into()
+            }),
+            text_color: if disabled {
+                color(122, 134, 141)
+            } else if primary {
+                color(14, 31, 30)
+            } else {
+                Color::WHITE
+            },
+            border: iced_runtime::core::border::rounded(height / 2.0)
+                .color(if pill {
+                    color(72, 99, 130)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .width(if pill { 1.0 } else { 0.0 }),
+            ..button::Style::default()
+        }
     });
-    let mut reader = decoder.read_info().ok()?;
-    let output_size = reader.output_buffer_size()?;
-    if output_size > MAX_ARTWORK_DECODED_BYTES {
-        return None;
+    if let Some(message) = message {
+        b.on_press(message)
+    } else {
+        b
     }
-    let mut decoded = vec![0; output_size];
-    let info = reader.next_frame(&mut decoded).ok()?;
-    let width = usize::try_from(info.width).ok()?;
-    let height = usize::try_from(info.height).ok()?;
-    if width == 0
-        || height == 0
-        || width.checked_mul(height)?.checked_mul(4)? > MAX_ARTWORK_DECODED_BYTES
-    {
-        return None;
-    }
-    let source = &decoded[..info.buffer_size()];
-    let rgba = match info.color_type {
-        ColorType::Rgba => source.to_vec(),
-        ColorType::Rgb => source
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-            .collect(),
-        ColorType::Grayscale => source
-            .iter()
-            .flat_map(|&gray| [gray, gray, gray, 255])
-            .collect(),
-        ColorType::GrayscaleAlpha => source
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
-            .collect(),
-        ColorType::Indexed => return None,
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum TransportIcon {
+    Previous,
+    Play,
+    Pause,
+    Next,
+    Speaker,
+    Muted,
+    Gear,
+    SoundWave,
+    Wifi,
+    Spotify,
+}
+
+fn transport_icon(icon: TransportIcon, disabled: bool) -> iced_runtime::core::image::Handle {
+    static ICONS: OnceLock<[iced_runtime::core::image::Handle; 20]> = OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        let kinds = [
+            TransportIcon::Previous,
+            TransportIcon::Play,
+            TransportIcon::Pause,
+            TransportIcon::Next,
+            TransportIcon::Speaker,
+            TransportIcon::Muted,
+            TransportIcon::Gear,
+            TransportIcon::SoundWave,
+            TransportIcon::Wifi,
+            TransportIcon::Spotify,
+        ];
+        std::array::from_fn(|index| make_transport_icon(kinds[index / 2], index % 2 == 1))
+    });
+    icons[icon as usize * 2 + usize::from(disabled)].clone()
+}
+
+fn make_transport_icon(icon: TransportIcon, disabled: bool) -> iced_runtime::core::image::Handle {
+    let ink = if disabled {
+        [139, 151, 158]
+    } else if matches!(icon, TransportIcon::Play | TransportIcon::Pause) {
+        [14, 35, 32]
+    } else if matches!(icon, TransportIcon::SoundWave | TransportIcon::Wifi) {
+        [248, 235, 140]
+    } else {
+        [231, 239, 243]
     };
-    let mut pixels = center_crop_rgba(&rgba, width, height);
-    let accent = Accent::from_rgba(&pixels, ARTWORK_SIZE as usize, ARTWORK_SIZE as usize);
-    let radius = (ARTWORK_SIZE as f32 * ARTWORK_CORNER_RADIUS_RATIO).round();
-    let max_x = ARTWORK_SIZE.saturating_sub(1);
-    let max_y = ARTWORK_SIZE.saturating_sub(1);
-    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (index % ARTWORK_SIZE as usize) as u32;
-        let y = (index / ARTWORK_SIZE as usize) as u32;
+    let mut pixels = vec![0; 56 * 56 * 4];
+    for y in 0..56 {
+        for x in 0..56 {
+            let mut coverage = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
+                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
+                    let filled = match icon {
+                        TransportIcon::Previous | TransportIcon::Next => {
+                            let px = if matches!(icon, TransportIcon::Next) {
+                                56.0 - px
+                            } else {
+                                px
+                            };
+                            (px >= 12.0 && px < 17.0 && (12.0..44.0).contains(&py))
+                                || (px >= 15.0
+                                    && px <= 41.0
+                                    && (py - 28.0).abs() <= (px - 15.0) * 16.0 / 26.0)
+                        }
+                        TransportIcon::Play => {
+                            px >= 16.0
+                                && px <= 43.0
+                                && (py - 28.0).abs() <= (43.0 - px) * 16.0 / 27.0
+                        }
+                        TransportIcon::Pause => {
+                            ((17.0..24.0).contains(&px) || (32.0..39.0).contains(&px))
+                                && (12.0..44.0).contains(&py)
+                        }
+                        TransportIcon::Speaker | TransportIcon::Muted => {
+                            let in_box = px >= 10.0 && px <= 18.0 && (py - 28.0).abs() <= 8.0;
+                            let in_cone = px >= 18.0
+                                && px <= 30.0
+                                && (py - 28.0).abs() <= 8.0 + (px - 18.0) * (8.0 / 12.0);
+                            let horn = in_box || in_cone;
+
+                            if matches!(icon, TransportIcon::Speaker) {
+                                let r1 = (px - 22.0).hypot(py - 28.0);
+                                let angle_ok = (py - 28.0).abs() <= (px - 24.0) * 1.1;
+                                let wave1 = px >= 33.0
+                                    && px <= 38.0
+                                    && angle_ok
+                                    && (13.0..=16.0).contains(&r1);
+                                let wave2 = px >= 39.0
+                                    && px <= 46.0
+                                    && angle_ok
+                                    && (19.5..=22.5).contains(&r1);
+                                horn || wave1 || wave2
+                            } else {
+                                let slash_dist =
+                                    ((py - 28.0) - (px - 24.0)).abs() / std::f32::consts::SQRT_2;
+                                let slash = slash_dist <= 1.8
+                                    && (9.0..=41.0).contains(&px)
+                                    && (13.0..=45.0).contains(&py);
+                                let gap = slash_dist <= 3.2 && (9.0..=32.0).contains(&px);
+                                (horn && !gap) || slash
+                            }
+                        }
+                        TransportIcon::Gear => {
+                            let cx = 28.0;
+                            let cy = 28.0;
+                            let r = (px - cx).hypot(py - cy);
+                            let angle = (py - cy).atan2(px - cx);
+                            let teeth = (6.0 * angle).cos();
+                            let outer_r = 17.5 + 4.5 * teeth.max(0.0);
+                            r <= outer_r && r >= 7.0 && (r <= 17.5 || teeth > 0.3)
+                        }
+                        TransportIcon::SoundWave => {
+                            let bars = [
+                                (13.0, 18.0, 22.0, 34.0),
+                                (21.0, 26.0, 14.0, 42.0),
+                                (29.0, 34.0, 18.0, 38.0),
+                                (37.0, 42.0, 24.0, 32.0),
+                            ];
+                            bars.iter().any(|&(x0, x1, y0, y1)| {
+                                let radius = (x1 - x0) / 2.0;
+                                let cx = (x0 + x1) / 2.0;
+                                if px >= x0 && px <= x1 {
+                                    if py >= y0 + radius && py <= y1 - radius {
+                                        return true;
+                                    }
+                                    if (px - cx).hypot(py - (y0 + radius)) <= radius {
+                                        return true;
+                                    }
+                                    if (px - cx).hypot(py - (y1 - radius)) <= radius {
+                                        return true;
+                                    }
+                                }
+                                false
+                            })
+                        }
+                        TransportIcon::Wifi => {
+                            let cx = 28.0;
+                            let cy = 42.0;
+                            let dot = (px - cx).hypot(py - cy) <= 3.2;
+                            let r = (px - cx).hypot(py - cy);
+                            let angle_ok = py <= cy && (px - cx).abs() <= (cy - py) * 1.15;
+                            let arc1 = angle_ok && (11.0..=14.5).contains(&r);
+                            let arc2 = angle_ok && (20.5..=24.0).contains(&r);
+                            let arc3 = angle_ok && (30.0..=33.5).contains(&r);
+                            dot || arc1 || arc2 || arc3
+                        }
+                        TransportIcon::Spotify => {
+                            let stripe =
+                                [(15.0, 12.0, 44.0), (22.0, 14.0, 42.0), (29.0, 17.0, 39.0)]
+                                    .iter()
+                                    .any(|(top, left, right)| {
+                                        px >= *left
+                                            && px <= *right
+                                            && (py - (top + (px - 28.0).powi(2) / 85.0)).abs() < 1.5
+                                    });
+                            (px - 28.0).hypot(py - 28.0) < 25.0 && !stripe
+                        }
+                    };
+                    coverage += u8::from(filled);
+                }
+            }
+            let offset = (y * 56 + x) * 4;
+            pixels[offset..offset + 3].copy_from_slice(if matches!(icon, TransportIcon::Spotify) {
+                &[67, 230, 159]
+            } else {
+                &ink
+            });
+            pixels[offset + 3] = (u16::from(coverage) * 255 / 16) as u8;
+        }
+    }
+    iced_runtime::core::image::Handle::from_rgba(56, 56, pixels)
+}
+
+fn transport(
+    icon: TransportIcon,
+    primary: bool,
+    accent: Accent,
+    screen: Screen,
+    message: Option<Message>,
+) -> Button<'static, Message, Theme, Renderer> {
+    let disabled = message.is_none();
+    let diameter = if primary {
+        screen.primary_button_diameter()
+    } else {
+        screen.secondary_button_diameter()
+    };
+    let button = Button::new(
+        Container::new(Image::new(transport_icon(icon, disabled)))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::Fixed(diameter))
+    .height(Length::Fixed(diameter))
+    .style(move |_, status| {
+        use iced_widget::button;
+        let pressed = matches!(status, button::Status::Pressed);
+        button::Style {
+            background: Some(if disabled {
+                color(37, 47, 56).into()
+            } else if primary {
+                iced_runtime::core::gradient::Linear::new(0.0)
+                    .add_stop(0.0, accent.color_at(if pressed { 0.64 } else { 0.82 }))
+                    .add_stop(1.0, accent.color_at(0.72))
+                    .into()
+            } else {
+                iced_runtime::core::gradient::Linear::new(0.0)
+                    .add_stop(
+                        0.0,
+                        Color {
+                            a: 0.70,
+                            ..color(if pressed { 57 } else { 39 }, 59, 76)
+                        },
+                    )
+                    .add_stop(
+                        1.0,
+                        Color {
+                            a: 0.55,
+                            ..color(if pressed { 49 } else { 18 }, 37, 62)
+                        },
+                    )
+                    .into()
+            }),
+            border: iced_runtime::core::border::rounded(diameter / 2.0)
+                .color(if primary {
+                    accent.color_at(0.86)
+                } else {
+                    color(82, 107, 132)
+                })
+                .width(1),
+            ..button::Style::default()
+        }
+    });
+    if let Some(message) = message {
+        button.on_press(message)
+    } else {
+        button
+    }
+}
+
+fn background_pixels(screen: Screen, colors: BackdropColors) -> Vec<u32> {
+    let tint = |rgb: [u8; 3], strength: f32| rgb.map(|channel| f32::from(channel) * strength);
+    let left_ink = tint(colors.left, 0.54);
+    let top_ink = tint(colors.top, 0.40);
+    let art_ink = tint(colors.lower, 0.22);
+    let halo_ink = tint(colors.top, 0.16);
+    let bottom_ink = tint(colors.left, 0.43);
+    let sw = screen.width;
+    let sh = screen.height;
+    let swf = sw as f32;
+    let shf = sh as f32;
+    let mut pixels = Vec::with_capacity(sw * sh);
+    // Compute once when artwork changes; ordinary frame updates reuse this buffer.
+    let glow_x = |center: f32, spread: f32| -> Vec<f32> {
+        (0..sw)
+            .map(|x| (-((x as f32 / swf - center) / spread).powi(2)).exp())
+            .collect()
+    };
+    let left = glow_x(-0.05, 0.22);
+    let top = glow_x(0.72, 0.20);
+    let art = glow_x(0.25, 0.29);
+    let right = glow_x(1.03, 0.30);
+    let play = glow_x(0.63, 0.10);
+    let bottom = glow_x(0.26, 0.20);
+    for y in 0..sh {
+        let yf = y as f32 / shf;
+        let gaussian_y = |center: f32, spread: f32| (-((yf - center) / spread).powi(2)).exp();
+        let left_y = gaussian_y(0.28, 0.37);
+        let top_y = gaussian_y(-0.08, 0.23);
+        let art_y = gaussian_y(0.53, 0.35);
+        let right_y = gaussian_y(0.36, 0.43);
+        let play_y = gaussian_y(0.57, 0.17);
+        let bottom_y = gaussian_y(1.08, 0.23);
+        for x in 0..sw {
+            let red = left[x] * left_y;
+            let gold = top[x] * top_y;
+            let warmth = art[x] * art_y;
+            let blue = right[x] * right_y;
+            let halo = play[x] * play_y;
+            let rose = bottom[x] * bottom_y;
+            let channel = |index: usize, base: f32, cool: f32| {
+                (base
+                    + red * left_ink[index]
+                    + gold * top_ink[index]
+                    + warmth * art_ink[index]
+                    + blue * cool
+                    + halo * halo_ink[index]
+                    + rose * bottom_ink[index])
+                    .min(255.0) as u32
+            };
+            let r = channel(0, 8.0, 6.0);
+            let g = channel(1, 17.0, 13.0);
+            let b = channel(2, 30.0, 32.0);
+            pixels.push(0xff00_0000 | r << 16 | g << 8 | b);
+        }
+    }
+    pixels
+}
+
+// TinySkia returns premultiplied RGBA. Blend it over the cached gradient
+// without asking the renderer to repaint a million-pixel image every frame.
+fn composite_pixel(rgba: u32, bg: u32) -> u32 {
+    let alpha = rgba >> 24;
+    if alpha == 0 {
+        bg
+    } else if alpha == 255 {
+        rgba | 0xff00_0000
+    } else {
+        let inv_alpha = 255 - alpha;
+        let blend = |source: u32, base: u32| (source + (base * inv_alpha + 127) / 255).min(255);
+        0xff00_0000
+            | blend((rgba >> 16) & 255, (bg >> 16) & 255) << 16
+            | blend((rgba >> 8) & 255, (bg >> 8) & 255) << 8
+            | blend(rgba & 255, bg & 255)
+    }
+}
+
+type PixelBounds = (usize, usize, usize, usize);
+
+fn composite_region(
+    pixels: &mut [u32],
+    (x0, y0, x1, y1): PixelBounds,
+    screen: Screen,
+    background: &[u32],
+) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let index = y * screen.width + x;
+            pixels[index] = composite_pixel(pixels[index], background[index]);
+        }
+    }
+}
+
+fn pixel_bounds(rect: Rectangle, screen: Screen) -> PixelBounds {
+    let x0 = rect.x.floor().max(0.0) as usize;
+    let y0 = rect.y.floor().max(0.0) as usize;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, screen.width as f32) as usize;
+    let y1 = (rect.y + rect.height)
+        .ceil()
+        .clamp(0.0, screen.height as f32) as usize;
+    (x0, y0, x1, y1)
+}
+
+fn merge_regions(regions: Vec<Rectangle>, screen: Screen) -> Vec<Rectangle> {
+    let mut merged: Vec<PixelBounds> = Vec::new();
+    for region in regions {
+        let mut bounds = pixel_bounds(region, screen);
+        if bounds.0 >= bounds.2 || bounds.1 >= bounds.3 {
+            continue;
+        }
+        loop {
+            let overlap = merged.iter().position(|other| {
+                bounds.0 < other.2 && other.0 < bounds.2 && bounds.1 < other.3 && other.1 < bounds.3
+            });
+            let Some(index) = overlap else { break };
+            let other = merged.swap_remove(index);
+            bounds = (
+                bounds.0.min(other.0),
+                bounds.1.min(other.1),
+                bounds.2.max(other.2),
+                bounds.3.max(other.3),
+            );
+        }
+        merged.push(bounds);
+    }
+
+    merged
+        .into_iter()
+        .map(|(x0, y0, x1, y1)| {
+            Rectangle::new(
+                Point::new(x0 as f32, y0 as f32),
+                Size::new((x1 - x0) as f32, (y1 - y0) as f32),
+            )
+        })
+        .collect()
+}
+
+fn slider_appearance(enabled: bool, dynamic_accent: Accent) -> iced_widget::slider::Style {
+    let accent = if enabled {
+        dynamic_accent.color_at(0.76)
+    } else {
+        color(84, 99, 107)
+    };
+    iced_widget::slider::Style {
+        rail: iced_widget::slider::Rail {
+            backgrounds: (accent.into(), color(57, 71, 79).into()),
+            width: 7.0,
+            border: iced_runtime::core::border::rounded(4),
+        },
+        handle: iced_widget::slider::Handle {
+            shape: iced_widget::slider::HandleShape::Circle { radius: 13.0 },
+            background: accent.into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        format!("{}…", text.chars().take(max - 1).collect::<String>())
+    } else {
+        text.to_owned()
+    }
+}
+
+fn time(us: i64) -> String {
+    let seconds = (us / 1_000_000).max(0);
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn rounded_artwork(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<(iced_runtime::core::image::Handle, Accent, BackdropColors)> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let accent = Accent::from_image(&image);
+    let backdrop = BackdropColors::from_image(&image);
+    let mut pixels = image
+        .resize_to_fill(width, height, FilterType::Triangle)
+        .to_rgba8();
+    let radius = (height as f32 * (26.0 / 338.0)).round();
+    let max_x = width.saturating_sub(1);
+    let max_y = height.saturating_sub(1);
+    for (x, y, pixel) in pixels.enumerate_pixels_mut() {
         let dx = (radius - (x.min(max_x - x) as f32 + 0.5)).max(0.0);
         let dy = (radius - (y.min(max_y - y) as f32 + 0.5)).max(0.0);
         let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-        pixel[3] = (f32::from(pixel[3]) * coverage).round() as u8;
+        pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
     }
     Some((
-        Handle::from_rgba(ARTWORK_SIZE, ARTWORK_SIZE, pixels),
+        iced_runtime::core::image::Handle::from_rgba(width, height, pixels.into_raw()),
         accent,
+        backdrop,
     ))
 }
 
-fn center_crop_rgba(source: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let target = ARTWORK_SIZE as usize;
-    let crop_size = width.min(height);
-    let left = (width - crop_size) / 2;
-    let top = (height - crop_size) / 2;
-    let mut output = Vec::with_capacity(target * target * 4);
+impl App {
+    fn set_backdrop(&mut self, backdrop: BackdropColors) -> bool {
+        if self.backdrop == backdrop {
+            return false;
+        }
+        self.backdrop = backdrop;
+        self.background = background_pixels(self.screen, backdrop);
+        true
+    }
 
-    for y in 0..target {
-        let source_y = top + y * crop_size / target;
-        for x in 0..target {
-            let source_x = left + x * crop_size / target;
-            let source_offset = (source_y * width + source_x) * 4;
-            output.extend_from_slice(&source[source_offset..source_offset + 4]);
+    pub fn position_us_at(&self, now: Instant) -> i64 {
+        let Some(player) = self.state.as_ref().and_then(|state| state.player.as_ref()) else {
+            return 0;
+        };
+        let duration = player.duration_us.unwrap_or(0).max(0);
+        let pending = self
+            .seek_pending
+            .as_ref()
+            .filter(|pending| player.track_id.as_deref() == Some(pending.track_id.as_str()));
+        let position = if let Some(pending) = pending {
+            pending
+                .position_us
+                .saturating_add(if player.status == "Playing" {
+                    now.duration_since(pending.at)
+                        .as_micros()
+                        .min(i64::MAX as u128) as i64
+                } else {
+                    0
+                })
+        } else if player.status == "Playing" {
+            self.position_anchor
+                .map(|anchor| {
+                    anchor.position_us.saturating_add(
+                        now.duration_since(anchor.at)
+                            .as_micros()
+                            .min(i64::MAX as u128) as i64,
+                    )
+                })
+                .or(player.position_us)
+                .unwrap_or(0)
+        } else {
+            player.position_us.unwrap_or(0)
+        };
+        position.clamp(0, duration)
+    }
+
+    fn volume_percent(&self) -> u32 {
+        self.volume_draft
+            .or_else(|| self.volume_pending.as_ref().map(|pending| pending.percent))
+            .unwrap_or_else(|| self.state.as_ref().map(|state| state.volume).unwrap_or(0))
+            .min(100)
+    }
+
+    pub fn apply_state(&mut self, state: State) -> DamageSet {
+        let now = Instant::now();
+        let mut damage = state_damage(self.state.as_ref(), &state);
+        let new_player = state.player.as_ref();
+        let new_track = new_player.and_then(|player| player.track_id.as_deref());
+        let position = new_player.and_then(|player| player.position_us);
+        let position_drift = position
+            .is_some_and(|position| position.abs_diff(self.position_us_at(now)) > 1_500_000);
+        let mut sync_position = state.position_sync
+            || self.position_anchor.is_none()
+            || position_context_changed(self.state.as_ref(), &state)
+            || position_drift;
+
+        if let Some(pending) = self.seek_pending.as_ref() {
+            let same_track = new_track == Some(pending.track_id.as_str());
+            let acknowledged = same_track
+                && position.is_some_and(|position| {
+                    let elapsed = if new_player.is_some_and(|player| player.status == "Playing") {
+                        now.duration_since(pending.at)
+                            .as_micros()
+                            .min(i64::MAX as u128) as i64
+                    } else {
+                        0
+                    };
+                    position.abs_diff(pending.position_us.saturating_add(elapsed)) <= 1_500_000
+                });
+            if acknowledged || !same_track {
+                self.seek_pending = None;
+                sync_position = true;
+            } else {
+                sync_position = false;
+            }
+        }
+
+        if self
+            .volume_pending
+            .as_ref()
+            .is_some_and(|pending| state.volume.abs_diff(pending.percent) <= 1)
+        {
+            self.volume_pending = None;
+        }
+        if sync_position {
+            self.position_anchor = position.map(|position_us| PositionAnchor {
+                position_us,
+                at: now,
+            });
+        }
+
+        self.connected = true;
+        self.error = None;
+        self.state = Some(state);
+        if sync_position {
+            damage.add(DAMAGE_SEEK);
+        }
+        damage
+    }
+
+    pub fn expire_pending(&mut self, now: Instant) -> DamageSet {
+        let mut damage = DamageSet::default();
+        if self.seek_pending.as_ref().is_some_and(|pending| {
+            now.duration_since(pending.at) >= std::time::Duration::from_secs(3)
+        }) {
+            if let Some(pending) = self.seek_pending.take() {
+                self.position_anchor = pending.previous_anchor;
+            }
+            damage.add(DAMAGE_SEEK);
+        }
+        if self.volume_pending.as_ref().is_some_and(|pending| {
+            now.duration_since(pending.at) >= std::time::Duration::from_secs(3)
+        }) {
+            self.volume_pending = None;
+            damage.add(DAMAGE_VOLUME);
+        }
+        damage
+    }
+
+    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+        let accent = self.accent;
+        let accent_color = accent.color_at(0.78);
+        let player = self.state.as_ref().and_then(|s| s.player.as_ref());
+        let title = player
+            .map(|p| p.title.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Nothing playing");
+        let artist = player
+            .map(|p| p.artist.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Open a player on your PC");
+        let album = player
+            .and_then(|p| p.album.as_deref())
+            .filter(|s| !s.is_empty());
+        let title = shortened(title, 36);
+        let artist = shortened(artist, 50);
+        let album = album.map(|a| shortened(a, 50));
+        let duration = player.and_then(|p| p.duration_us).unwrap_or(0).max(0);
+        let position = self.position_us_at(Instant::now());
+        let seek_value = self.seek_draft.unwrap_or_else(|| {
+            if duration > 0 {
+                (position as f64 * 1000.0 / duration as f64) as u32
+            } else {
+                0
+            }
+        });
+        let seekable = self.connected
+            && player.is_some_and(|p| p.can_seek && duration > 0 && p.track_id.is_some());
+        let player_name = player
+            .map(|p| p.id.rsplit('.').next().unwrap_or("Player"))
+            .unwrap_or("No player");
+        let connected_color = if self.connected {
+            accent_color
+        } else {
+            color(240, 151, 126)
+        };
+
+        let state_label = if !self.connected {
+            "DISCONNECTED"
+        } else {
+            match self.transport {
+                TransportMode::Usb => "USB CONNECTED",
+                TransportMode::Wifi => "WIFI CONNECTED",
+            }
+        };
+
+        let player_icon = Image::new(transport_icon(TransportIcon::SoundWave, false))
+            .width(Length::Fixed(self.screen.scale_y(36.0)))
+            .height(Length::Fixed(self.screen.scale_y(36.0)));
+        let player_label = if self.connected {
+            if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
+                format!("{player_name}  ▾")
+            } else {
+                player_name.to_owned()
+            }
+        } else {
+            "OFFLINE".to_owned()
+        };
+
+        let player_widget: Element<'_, Message, Theme, Renderer> =
+            if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
+                Button::new(
+                    Row::new()
+                        .spacing(12)
+                        .align_y(Alignment::Center)
+                        .push(player_icon)
+                        .push(secondary(player_label, 30)),
+                )
+                .padding([4, 8])
+                .style(|_, status| {
+                    use iced_widget::button;
+                    let pressed = matches!(status, button::Status::Pressed);
+                    button::Style {
+                        background: pressed.then_some(color(37, 50, 62).into()),
+                        text_color: color(158, 173, 185),
+                        border: iced_runtime::core::border::rounded(8),
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::SelectNextPlayer)
+                .into()
+            } else {
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(player_icon)
+                    .push(secondary(player_label, 30))
+                    .into()
+            };
+
+        let connection_icon: Element<'_, Message, Theme, Renderer> =
+            if self.connected && self.transport == TransportMode::Usb {
+                Container::new("")
+                    .width(Length::Fixed(self.screen.scale_y(12.0)))
+                    .height(Length::Fixed(self.screen.scale_y(12.0)))
+                    .style(move |_| {
+                        iced_widget::container::Style::default()
+                            .background(connected_color)
+                            .border(iced_runtime::core::border::rounded(6))
+                    })
+                    .into()
+            } else {
+                Image::new(transport_icon(TransportIcon::Wifi, !self.connected))
+                    .width(Length::Fixed(self.screen.scale_y(32.0)))
+                    .height(Length::Fixed(self.screen.scale_y(32.0)))
+                    .into()
+            };
+        let status_indicator = Row::new()
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(connection_icon)
+            .push(label(state_label, 18).color(connected_color));
+
+        let top_row = Row::new()
+            .spacing(20)
+            .align_y(Alignment::Center)
+            .push(player_widget)
+            .push(Container::new("").width(Length::Fill))
+            .push(status_indicator);
+
+        let top_bar = Container::new(top_row)
+            .id("tf790.header")
+            .center_y(Length::Fixed(self.screen.header_height()))
+            .width(Length::Fill);
+
+        let status_badge = player.map(|player| {
+            let status_text = if player.status == "Playing" {
+                "PLAYING"
+            } else {
+                "PAUSED"
+            };
+            Container::new(label(status_text, 16).color(accent.color_at(0.85)))
+                .padding([4, 16])
+                .style(move |_| {
+                    iced_widget::container::Style::default()
+                        .background(accent.color_at(0.18))
+                        .border(
+                            iced_runtime::core::border::rounded(12)
+                                .color(accent.color_at(0.38))
+                                .width(1),
+                        )
+                })
+        });
+
+        let cover_w = self.screen.artwork_width();
+        let cover_h = self.screen.artwork_height();
+        let cover: Element<'_, Message, Theme, Renderer> = if let Some((_, handle)) = &self.artwork
+        {
+            Image::new(handle.clone())
+                .width(Length::Fixed(cover_w))
+                .height(Length::Fixed(cover_h))
+                .into()
+        } else {
+            card(
+                Column::new()
+                    .spacing(16)
+                    .align_x(Alignment::Center)
+                    .push(secondary("NO ARTWORK", 20))
+                    .push(
+                        Container::new(label("TF", 108).color(accent_color))
+                            .center_x(Length::Fill)
+                            .height(Length::Fixed((cover_h / 2.0).round())),
+                    )
+                    .push(secondary("MEDIA  /  REMOTE", 21)),
+            )
+            .center_x(Length::Fill)
+            .padding(25)
+            .width(Length::Fixed(cover_w))
+            .height(Length::Fixed(cover_h))
+            .into()
+        };
+        let cover = Container::new(cover)
+            .id("tf790.artwork")
+            .width(Length::Fixed(cover_w))
+            .height(Length::Fixed(cover_h));
+
+        let progress_row = Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(secondary(time(position), 18))
+            .push(if seekable {
+                Slider::new(0..=1000, seek_value, Message::SeekChanged)
+                    .on_release(Message::SeekReleased)
+                    .style(move |_, _| slider_appearance(true, accent))
+                    .width(Length::Fill)
+                    .height(32)
+            } else {
+                Slider::new(0..=1000, seek_value, |_| Message::SeekChanged(0))
+                    .style(move |_, _| slider_appearance(false, accent))
+                    .width(Length::Fill)
+                    .height(32)
+            })
+            .push(secondary(
+                if duration > 0 {
+                    time(duration)
+                } else {
+                    "--:--".into()
+                },
+                18,
+            ));
+        let progress = Container::new(progress_row)
+            .id("tf790.seek")
+            .width(Length::Fill);
+        let controls = Row::new()
+            .spacing(self.screen.scale_y(22.0))
+            .align_y(Alignment::Center)
+            .push(transport(
+                TransportIcon::Previous,
+                false,
+                accent,
+                self.screen,
+                self.connected
+                    .then_some(player)
+                    .flatten()
+                    .filter(|p| p.can_previous)
+                    .map(|_| Message::Previous),
+            ))
+            .push(transport(
+                if player.is_some_and(|p| p.status == "Playing") {
+                    TransportIcon::Pause
+                } else {
+                    TransportIcon::Play
+                },
+                true,
+                accent,
+                self.screen,
+                self.connected
+                    .then_some(player)
+                    .flatten()
+                    .map(|_| Message::PlayPause),
+            ))
+            .push(transport(
+                TransportIcon::Next,
+                false,
+                accent,
+                self.screen,
+                self.connected
+                    .then_some(player)
+                    .flatten()
+                    .filter(|p| p.can_next)
+                    .map(|_| Message::Next),
+            ));
+        let mut details_column = Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if let Some(badge) = status_badge {
+            details_column = details_column
+                .push(badge)
+                .push(Container::new("").height(Length::Fixed(self.screen.scale_y(12.0))));
+        }
+        details_column = details_column
+            .push(label(title, 52).font(title_font()))
+            .push(secondary(artist, 29));
+
+        if let Some(album_name) = album {
+            details_column = details_column.push(secondary(album_name, 23));
+        }
+
+        details_column = details_column
+            .push(Container::new("").height(Length::Fill))
+            .push(
+                Container::new(controls)
+                    .id("tf790.controls")
+                    .center_x(Length::Fill)
+                    .width(Length::Fill),
+            )
+            .push(Container::new("").height(Length::Fixed(self.screen.scale_y(14.0))))
+            .push(progress)
+            .push(Container::new("").height(Length::Fixed(self.screen.scale_y(10.0))));
+        let details = Container::new(details_column)
+            .id("tf790.details")
+            .width(Length::Fill)
+            .height(Length::Fixed(cover_h));
+        let main = Row::new()
+            .spacing(self.screen.scale_x(56.0))
+            .align_y(Alignment::Start)
+            .push(cover)
+            .push(details);
+
+        let volume = self.volume_percent();
+        let muted = self.state.as_ref().is_some_and(|state| state.muted);
+        let volume_enabled = self.connected;
+        let volume_bar = Slider::new(0..=100, volume, Message::VolumeChanged)
+            .on_release(Message::VolumeReleased)
+            .style(move |_, _| slider_appearance(volume_enabled, accent))
+            .width(Length::Fill)
+            .height(40);
+        let control_h = self.screen.control_button_height();
+        let volume_panel = card(
+            Container::new(
+                Row::new()
+                    .spacing(18)
+                    .align_y(Alignment::Center)
+                    .push(
+                        Image::new(transport_icon(TransportIcon::Speaker, false))
+                            .width(Length::Fixed(28.0))
+                            .height(Length::Fixed(28.0)),
+                    )
+                    .push(secondary("HOST VOLUME", 18))
+                    .push(
+                        Container::new(
+                            Row::new()
+                                .spacing(18)
+                                .align_y(Alignment::Center)
+                                .push(label(format!("{volume}%"), 28).color(accent_color))
+                                .push(volume_bar),
+                        )
+                        .id("tf790.volume.value")
+                        .width(Length::Fill),
+                    )
+                    .push(
+                        Container::new("")
+                            .width(Length::Fixed(1.0))
+                            .height(Length::Fixed(self.screen.scale_y(36.0)))
+                            .style(|_| {
+                                iced_widget::container::Style::default()
+                                    .background(color(55, 68, 79))
+                            }),
+                    )
+                    .push(
+                        Container::new(control(
+                            if muted { "UNMUTE" } else { "MUTE" },
+                            18,
+                            self.screen.scale_x(140.0),
+                            control_h,
+                            false,
+                            muted,
+                            Some(if muted {
+                                TransportIcon::Muted
+                            } else {
+                                TransportIcon::Speaker
+                            }),
+                            accent,
+                            self.connected.then_some(Message::Mute),
+                        ))
+                        .id("tf790.mute")
+                        .padding([0, 4]),
+                    )
+                    .push(control(
+                        "SETTINGS",
+                        16,
+                        self.screen.scale_x(140.0),
+                        control_h,
+                        false,
+                        self.settings_open,
+                        Some(TransportIcon::Gear),
+                        accent,
+                        Some(Message::ToggleSettings),
+                    )),
+            )
+            .center_y(Length::Fill)
+            .width(Length::Fill),
+        )
+        .style(|_| {
+            iced_widget::container::Style::default()
+                .background(
+                    iced_runtime::core::gradient::Linear::new(0.0)
+                        .add_stop(
+                            0.0,
+                            Color {
+                                a: 0.78,
+                                ..color(27, 46, 69)
+                            },
+                        )
+                        .add_stop(
+                            1.0,
+                            Color {
+                                a: 0.70,
+                                ..color(18, 36, 61)
+                            },
+                        ),
+                )
+                .border(
+                    iced_runtime::core::border::rounded(22)
+                        .color(color(66, 91, 121))
+                        .width(1),
+                )
+        })
+        .padding([10, 24])
+        .width(Length::Fill)
+        .height(Length::Fixed(self.screen.volume_panel_height()))
+        .id("tf790.volume");
+        let footer = self.error.as_deref().unwrap_or(if !self.connected {
+            "Connect to your PC to start controlling playback"
+        } else {
+            ""
+        });
+        let mut content = Column::new()
+            .padding([18, 32])
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(top_bar)
+            .push(Container::new("").height(Length::Fixed(self.screen.scale_y(22.0))))
+            .push(main)
+            .push(Container::new("").height(Length::Fill))
+            .push(volume_panel);
+        if !footer.is_empty() {
+            content = content
+                .push(Container::new("").height(Length::Fixed(self.screen.scale_y(8.0))))
+                .push(
+                    Container::new(secondary(footer.chars().take(95).collect::<String>(), 19))
+                        .id("tf790.footer")
+                        .width(Length::Fill),
+                );
+        }
+        let base = Container::new(content)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if self.settings_open {
+            let mut settings_content = Column::new()
+                .spacing(10)
+                .push(
+                    Row::new()
+                        .align_y(Alignment::Center)
+                        .push(secondary("DISPLAY BRIGHTNESS", 18).width(Length::Fill))
+                        .push(
+                            label(format!("{}%", self.brightness_percent), 24).color(accent_color),
+                        ),
+                )
+                .push(
+                    Slider::new(
+                        BRIGHTNESS_MIN_PERCENT..=100,
+                        self.brightness_percent,
+                        Message::BrightnessChanged,
+                    )
+                    .style(move |_, _| slider_appearance(true, accent))
+                    .width(Length::Fill)
+                    .height(32),
+                );
+            let transport_btn_h = self.screen.scale_y(32.0);
+            let transport_row = Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(secondary("CONNECTION", 15).width(Length::Fill))
+                .push(control(
+                    "USB",
+                    14,
+                    self.screen.scale_x(78.0),
+                    transport_btn_h,
+                    false,
+                    self.transport == TransportMode::Usb,
+                    None,
+                    accent,
+                    self.available_transports[TransportMode::Usb.index()]
+                        .then_some(Message::SelectTransport(TransportMode::Usb)),
+                ))
+                .push(control(
+                    "WI-FI",
+                    14,
+                    self.screen.scale_x(86.0),
+                    transport_btn_h,
+                    false,
+                    self.transport == TransportMode::Wifi,
+                    None,
+                    accent,
+                    self.available_transports[TransportMode::Wifi.index()]
+                        .then_some(Message::SelectTransport(TransportMode::Wifi)),
+                ));
+            settings_content = settings_content.push(transport_row);
+            let settings_card_w = self.screen.settings_card_width();
+            let settings_card_h = self.screen.settings_card_height();
+            let settings = card(settings_content)
+                .padding(18)
+                .width(Length::Fixed(settings_card_w))
+                .height(Length::Fixed(settings_card_h))
+                .id("tf790.settings");
+            let overlay = Container::new(settings)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced_runtime::core::alignment::Horizontal::Right)
+                .align_y(iced_runtime::core::alignment::Vertical::Bottom)
+                .padding(iced_runtime::core::Padding {
+                    top: 0.0,
+                    bottom: self.screen.scale_y(144.0),
+                    left: 0.0,
+                    right: self.screen.scale_x(32.0),
+                });
+            Stack::new()
+                .push(base)
+                .push(overlay)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base.into()
         }
     }
-    output
+
+    pub fn handle(&mut self, message: Message) -> Option<ClientCommand> {
+        let message = match message {
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+                return None;
+            }
+            Message::SelectTransport(transport) => {
+                if self.available_transports[transport.index()] && self.transport != transport {
+                    self.transport = transport;
+                    self.pending_transport = Some(transport);
+                    self.connected = false;
+                    self.state = None;
+                    self.error = Some(match transport {
+                        TransportMode::Usb => "Connecting over USB…".into(),
+                        TransportMode::Wifi => "Connecting over Wi-Fi…".into(),
+                    });
+                    self.seek_draft = None;
+                    self.seek_pending = None;
+                    self.volume_draft = None;
+                    self.volume_pending = None;
+                    self.position_anchor = None;
+                    self.artwork = None;
+                    self.accent = Accent::default();
+                    self.set_backdrop(BackdropColors::default());
+                }
+                return None;
+            }
+            Message::BrightnessChanged(value) => {
+                self.brightness_percent = value.clamp(BRIGHTNESS_MIN_PERCENT, 100);
+                return None;
+            }
+            message => message,
+        };
+        if !self.connected {
+            return None;
+        }
+        let player = self.state.as_ref().and_then(|state| state.player.as_ref());
+        match message {
+            Message::Previous => player.map(|player| ClientCommand::Previous {
+                player_id: player.id.clone(),
+            }),
+            Message::PlayPause => player.map(|player| ClientCommand::PlayPause {
+                player_id: player.id.clone(),
+            }),
+            Message::Next => player.map(|player| ClientCommand::Next {
+                player_id: player.id.clone(),
+            }),
+            Message::SeekChanged(value) => {
+                if player
+                    .is_some_and(|player| player.can_seek && player.duration_us.unwrap_or(0) > 0)
+                {
+                    self.seek_draft = Some(value);
+                    if let Some(pending) = self.seek_pending.take() {
+                        self.position_anchor = pending.previous_anchor;
+                    }
+                }
+                None
+            }
+            Message::SeekReleased => {
+                let value = self.seek_draft.take();
+                let target = value.and_then(|value| {
+                    player.and_then(|player| {
+                        Some((
+                            player.id.clone(),
+                            player.track_id.clone()?,
+                            player.duration_us?.max(0),
+                            value,
+                        ))
+                    })
+                });
+                target.map(|(player_id, track_id, duration, value)| {
+                    let position_us = (duration as f64 * value as f64 / 1000.0) as i64;
+                    let at = Instant::now();
+                    let previous_anchor = self.position_anchor;
+                    self.seek_pending = Some(PendingSeek {
+                        position_us,
+                        track_id: track_id.clone(),
+                        at,
+                        previous_anchor,
+                    });
+                    self.position_anchor = Some(PositionAnchor { position_us, at });
+                    ClientCommand::Seek {
+                        player_id,
+                        track_id,
+                        position_us,
+                    }
+                })
+            }
+            Message::VolumeChanged(value) => {
+                self.volume_draft = Some(value);
+                self.volume_pending = None;
+                None
+            }
+            Message::VolumeReleased => self.volume_draft.take().map(|percent| {
+                self.volume_pending = Some(PendingVolume {
+                    percent,
+                    at: Instant::now(),
+                });
+                ClientCommand::Volume { percent }
+            }),
+            Message::Mute => self.state.as_ref().map(|state| ClientCommand::Mute {
+                muted: !state.muted,
+            }),
+            Message::SelectNextPlayer => self.state.as_ref().and_then(|state| {
+                let current = player.map(|player| player.id.as_str());
+                let index = state
+                    .players
+                    .iter()
+                    .position(|id| Some(id.as_str()) == current)
+                    .unwrap_or(0);
+                state
+                    .players
+                    .get((index + 1) % state.players.len())
+                    .map(|id| ClientCommand::Select { id: id.clone() })
+            }),
+            Message::ToggleSettings
+            | Message::SelectTransport(_)
+            | Message::BrightnessChanged(_) => None,
+        }
+    }
 }
 
-fn color(r: u8, g: u8, b: u8) -> Color {
-    Color::from_rgb8(r, g, b)
+pub fn seek_damage() -> DamageSet {
+    DamageSet(DAMAGE_SEEK)
+}
+
+// Touch and hover changes need a repaint of the widget under the cursor.
+pub fn input_damage() -> DamageSet {
+    DamageSet(DAMAGE_INPUT)
+}
+
+pub fn message_damage(messages: &[Message]) -> DamageSet {
+    let mut damage = DamageSet::default();
+    for message in messages {
+        match message {
+            Message::Previous | Message::PlayPause | Message::Next => damage.add(DAMAGE_CONTROLS),
+            Message::SeekChanged(_) | Message::SeekReleased => damage.add(DAMAGE_SEEK),
+            Message::VolumeChanged(_) | Message::VolumeReleased => damage.add(DAMAGE_VOLUME),
+            Message::Mute => damage.add(DAMAGE_MUTE),
+            Message::SelectNextPlayer => damage.add(DAMAGE_HEADER),
+            Message::ToggleSettings => {
+                damage.add(DAMAGE_SETTINGS | DAMAGE_VOLUME | DAMAGE_CONTROLS | DAMAGE_ARTWORK);
+            }
+            Message::SelectTransport(_) => damage = DamageSet::full(),
+            Message::BrightnessChanged(_) => {
+                damage.add(DAMAGE_SETTINGS | DAMAGE_FOOTER);
+            }
+        }
+    }
+    damage
+}
+
+fn position_context_changed(old: Option<&State>, new: &State) -> bool {
+    let Some(old) = old else {
+        return true;
+    };
+    match (&old.player, &new.player) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            a.id != b.id
+                || a.status != b.status
+                || a.title != b.title
+                || a.artist != b.artist
+                || a.track_id != b.track_id
+                || a.duration_us != b.duration_us
+                || a.position_us.is_some() != b.position_us.is_some()
+        }
+    }
+}
+
+fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
+    let mut damage = DamageSet::default();
+    let Some(old) = old else {
+        damage.add(
+            DAMAGE_HEADER
+                | DAMAGE_DETAILS
+                | DAMAGE_ARTWORK
+                | DAMAGE_SEEK
+                | DAMAGE_CONTROLS
+                | DAMAGE_VOLUME
+                | DAMAGE_MUTE
+                | DAMAGE_FOOTER,
+        );
+        return damage;
+    };
+
+    if (old.players.len() > 1) != (new.players.len() > 1) {
+        damage.add(DAMAGE_HEADER);
+    }
+    if old.volume != new.volume {
+        damage.add(DAMAGE_VOLUME);
+    }
+    if old.muted != new.muted {
+        damage.add(DAMAGE_MUTE);
+    }
+    if new.position_sync {
+        damage.add(DAMAGE_SEEK);
+    }
+    match (&old.player, &new.player) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            damage.add(
+                DAMAGE_HEADER | DAMAGE_DETAILS | DAMAGE_ARTWORK | DAMAGE_SEEK | DAMAGE_CONTROLS,
+            );
+        }
+        (Some(a), Some(b)) => {
+            if a.id != b.id {
+                damage.add(
+                    DAMAGE_HEADER | DAMAGE_DETAILS | DAMAGE_ARTWORK | DAMAGE_SEEK | DAMAGE_CONTROLS,
+                );
+            }
+            if a.status != b.status {
+                damage.add(DAMAGE_DETAILS | DAMAGE_CONTROLS);
+            }
+            if a.title != b.title || a.artist != b.artist || a.album != b.album {
+                damage.add(DAMAGE_DETAILS);
+            }
+            if a.art_url != b.art_url {
+                damage.add(DAMAGE_ARTWORK);
+            }
+            if a.track_id != b.track_id
+                || a.duration_us != b.duration_us
+                || a.can_seek != b.can_seek
+            {
+                damage.add(DAMAGE_SEEK);
+            }
+            if a.can_next != b.can_next || a.can_previous != b.can_previous {
+                damage.add(DAMAGE_CONTROLS);
+            }
+            if a.position_us.is_some() != b.position_us.is_some() {
+                damage.add(DAMAGE_SEEK);
+            }
+        }
+    }
+    damage
+}
+
+// Offscreen UI surface plus the widget layout snapshot used to compute damage.
+pub struct FrameBuffer {
+    pixels: Vec<u32>,
+    layout: LayoutBounds,
+    clip_mask: tiny_skia::Mask,
+    viewport: iced_renderer::graphics::Viewport,
+}
+
+impl FrameBuffer {
+    pub fn new(screen: Screen) -> Self {
+        Self {
+            pixels: vec![0; screen.width * screen.height],
+            layout: LayoutBounds::default(),
+            clip_mask: tiny_skia::Mask::new(screen.width as u32, screen.height as u32)
+                .expect("clip mask matches the panel geometry"),
+            viewport: iced_renderer::graphics::Viewport::with_physical_size(
+                Size::new(screen.width as u32, screen.height as u32),
+                1.0,
+            ),
+        }
+    }
+}
+
+// Rasterize and blit only the regions the damage set reports.
+#[allow(clippy::type_complexity)]
+pub fn draw(
+    app: &App,
+    cache: user_interface::Cache,
+    renderer: &mut Renderer,
+    frame: &mut FrameBuffer,
+    blit: &mut dyn FnMut(&[u32], usize, usize, usize, usize),
+    cursor: mouse::Cursor,
+    damage: DamageSet,
+) -> user_interface::Cache {
+    let screen = app.screen;
+    let mut ui = UserInterface::build(app.view(), screen.size(), cache, renderer);
+    let redraw = [iced_runtime::core::event::Event::Window(
+        iced_runtime::core::window::Event::RedrawRequested(Instant::now()),
+    )];
+    let mut clipboard = iced_runtime::core::clipboard::Null;
+    let mut messages = Vec::new();
+    let _ = ui.update(&redraw, cursor, renderer, &mut clipboard, &mut messages);
+    ui.draw(renderer, &Theme::Dark, &renderer::Style::default(), cursor);
+    let mut current_layout = LayoutBounds::default();
+    ui.operate(renderer, &mut current_layout);
+    let regions = damage.regions(&frame.layout, &current_layout, cursor, screen);
+    let cache = ui.into_cache();
+    if regions.is_empty() {
+        return cache;
+    }
+
+    let mut pixmap = tiny_skia::PixmapMut::from_bytes(
+        bytemuck::cast_slice_mut(&mut frame.pixels),
+        screen.width as u32,
+        screen.height as u32,
+    )
+    .expect("offscreen pixel map matches the panel geometry");
+    renderer.draw(
+        &mut pixmap,
+        &mut frame.clip_mask,
+        &frame.viewport,
+        &regions,
+        Color::TRANSPARENT,
+    );
+
+    for region in &regions {
+        composite_region(
+            &mut frame.pixels,
+            pixel_bounds(*region, screen),
+            screen,
+            &app.background,
+        );
+    }
+    for region in &regions {
+        let (x0, y0, x1, y1) = pixel_bounds(*region, screen);
+        blit(&frame.pixels, x0, y0, x1, y1);
+    }
+    frame.layout = current_layout;
+    cache
 }
