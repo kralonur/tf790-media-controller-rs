@@ -15,7 +15,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde::Serialize;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
 
 mod session;
 
@@ -153,12 +153,19 @@ impl ArtworkReceiver {
     pub async fn receive_next(&mut self) -> ClientResult<ArtworkFrame> {
         let stream = self.connection.accept_uni().await?;
         let mut reader = BufReader::new(stream);
-        let header_line = read_bounded_line(&mut reader, MAX_ARTWORK_HEADER_BYTES).await?;
-        let header_line = header_line.ok_or_else(|| {
-            IoError::new(ErrorKind::UnexpectedEof, "artwork stream has no header")
-        })?;
-        let header_line = std::str::from_utf8(&header_line)?;
-        let ArtworkHeader::Artwork { key, length } = serde_json::from_str(header_line)?;
+        // The server frames the header as a big-endian u32 length followed by the JSON header.
+        let header_length = reader.read_u32().await?;
+        let header_length = usize::try_from(header_length)
+            .map_err(|_| IoError::new(ErrorKind::InvalidData, "artwork header is too large"))?;
+        if header_length > MAX_ARTWORK_HEADER_BYTES {
+            return Err(
+                IoError::new(ErrorKind::InvalidData, "artwork header exceeds size limit").into(),
+            );
+        }
+        let mut header = vec![0; header_length];
+        reader.read_exact(&mut header).await?;
+        let header = std::str::from_utf8(&header)?;
+        let ArtworkHeader::Artwork { key, length } = serde_json::from_str(header)?;
         let length = usize::try_from(length).map_err(|_| {
             IoError::new(
                 ErrorKind::InvalidData,
@@ -174,45 +181,6 @@ impl ArtworkReceiver {
         reader.read_exact(&mut bytes).await?;
 
         Ok(ArtworkFrame { key, bytes })
-    }
-}
-
-async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, IoError>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    loop {
-        let (consumed, terminated) = {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                if line.is_empty() {
-                    return Ok(None);
-                }
-                return Err(IoError::new(
-                    ErrorKind::UnexpectedEof,
-                    "artwork header is incomplete",
-                ));
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let consumed = newline.map_or(available.len(), |index| index + 1);
-            if line
-                .len()
-                .checked_add(consumed)
-                .is_none_or(|length| length > max_bytes)
-            {
-                return Err(IoError::new(
-                    ErrorKind::InvalidData,
-                    "artwork header exceeds size limit",
-                ));
-            }
-            line.extend_from_slice(&available[..consumed]);
-            (consumed, newline.is_some())
-        };
-        reader.consume(consumed);
-        if terminated {
-            return Ok(Some(line));
-        }
     }
 }
 
