@@ -21,19 +21,19 @@ const ARTWORK_WIDTH: f32 = ARTWORK_SIZE as f32;
 const ARTWORK_HEIGHT: f32 = ARTWORK_SIZE as f32;
 const PRIMARY_BUTTON_SIZE: f32 = 100.0;
 const SECONDARY_BUTTON_SIZE: f32 = 86.0;
-// The target seek slider provides one-tenth-of-a-percent precision.
+// The seek slider uses one step per one-tenth of a percent.
 pub const SEEK_STEPS: u32 = 1000;
-// The target brightness control clamps the panel to a visible minimum of five percent.
+// Clamp at five percent to keep the panel visibly lit.
 pub const MIN_BRIGHTNESS_PERCENT: u32 = 5;
-// Leave the target panel's lower-right transport and volume area unobstructed.
+// Keep the popover clear of the lower-right transport and volume controls.
 const SETTINGS_BOTTOM_OFFSET: f32 = 144.0;
-// target settings popover dimensions at the TF790 panel's 1600×600 layout.
+// Settings popover dimensions tuned for the TF790 panel's 1600×600 layout.
 const SETTINGS_CARD_WIDTH: f32 = 390.0;
 const SETTINGS_CARD_HEIGHT: f32 = 152.0;
 const SETTINGS_TRANSPORT_HEIGHT: f32 = 32.0;
 const SETTINGS_USB_WIDTH: f32 = 78.0;
 const SETTINGS_WIFI_WIDTH: f32 = 86.0;
-// Pending seek and volume commands follow the target client's three-second acknowledgement window.
+// Expire unacknowledged seek and volume drafts after three seconds.
 const PENDING_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 // Position updates within 1.5 seconds count as acknowledged to tolerate network timing jitter.
 const SEEK_ACK_TOLERANCE: Duration = Duration::from_millis(1500);
@@ -1095,7 +1095,7 @@ impl Accent {
     fn from_rgba(pixels: &[u8], width: usize, height: usize) -> Self {
         // 24 buckets distribute dominant artwork colors across 15-degree hue intervals.
         const HUE_BIN_COUNT: usize = 24;
-        // Sampling 48×48 pixels preserves the target's small, bounded color-analysis cost.
+        // Sample a small fixed grid to bound artwork color-analysis cost.
         const SAMPLE_SIZE: usize = 48;
         // Ignore transparent and nearly gray pixels when choosing an artwork accent.
         const MIN_ALPHA: f32 = 0.2;
@@ -1105,7 +1105,7 @@ impl Accent {
         const MAX_LIGHTNESS: f32 = 0.97;
         // A winning hue below this aggregate weight is treated as having no reliable accent.
         const MIN_ACCENT_WEIGHT: f32 = 1.0;
-        // Keep accents inside the target UI's legible saturation range.
+        // Limit artwork accents to a range that preserves text contrast.
         const MIN_ACCENT_SATURATION: f32 = 0.48;
         const MAX_ACCENT_SATURATION: f32 = 0.75;
 
@@ -1199,7 +1199,7 @@ impl Accent {
 fn rounded_artwork(bytes: &[u8]) -> Option<(Handle, Accent)> {
     // The maximum decoded RGBA image bounds memory if a peer sends an oversized PNG.
     const MAX_ARTWORK_DECODED_BYTES: usize = 16 * 1024 * 1024;
-    // The target's 26-pixel corner radius is scaled from its 338-pixel cover image.
+    // Scale the 26-pixel radius from the cover's 338-pixel design size.
     const ARTWORK_CORNER_RADIUS_RATIO: f32 = 26.0 / 338.0;
 
     let mut decoder = Decoder::new(Cursor::new(bytes));

@@ -23,9 +23,9 @@ const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-10
 const DEMO_POSITION_US: i64 = 42_000_000;
 const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
-// The target client redraws the playback position every 500 milliseconds by default.
+// Refresh the local playback position twice per second by default.
 const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
-// The target client permits no faster than 100-millisecond progress redraws.
+// Keep playback-position redraws at or below ten updates per second.
 const MIN_POSITION_INTERVAL_MS: u64 = 100;
 const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
 

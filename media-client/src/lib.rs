@@ -33,9 +33,9 @@ const CERTIFICATE_SHA256_ENV: &str = "TF790_QUIC_CERT_SHA256";
 const LEGACY_HOST_ENV: &str = "MEDIA_HOST";
 const LEGACY_TOKEN_ENV: &str = "MEDIA_TOKEN";
 const LEGACY_CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
-// The target protocol uses a small JSON metadata line before each artwork payload.
+// Bound the newline-delimited JSON artwork metadata record to four kibibytes.
 const MAX_ARTWORK_HEADER_BYTES: usize = 4096;
-// Bound decoded artwork transfer size to the target host's two-megabyte limit.
+// Match the media protocol's maximum artwork payload size of 2,000,000 bytes.
 const MAX_ARTWORK_BYTES: usize = 2_000_000;
 
 #[derive(Clone)]

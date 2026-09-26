@@ -21,7 +21,7 @@ use crate::{App, Message};
 // The TF790 panel's geometry, used only when FBIOGET_VSCREENINFO is unavailable.
 const DEFAULT_WIDTH: u32 = 1600;
 const DEFAULT_HEIGHT: u32 = 600;
-// The target device exposes its panel through the primary Linux framebuffer node.
+// The TF790 exposes its panel through the primary Linux framebuffer node.
 const FRAMEBUFFER_DEVICE: &str = "/dev/fb0";
 // The TF790 framebuffer exposes two 32-bit panel buffers in its shared-memory window.
 const FRAMEBUFFER_BUFFER_COUNT: usize = 2;

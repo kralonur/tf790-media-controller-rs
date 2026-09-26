@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{ArtworkFrame, ConnectionConfig, MediaClient};
 
-// The target client retries a lost session after two seconds.
+// Retry transient session failures after two seconds to avoid a rapid reconnect loop.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 pub enum SessionEvent {

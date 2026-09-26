@@ -11,7 +11,7 @@ use crate::TouchUpdate;
 
 // One queued event bounds stale touch input while the render loop catches up.
 const TOUCH_EVENT_QUEUE_CAPACITY: usize = 1;
-// Default touchscreen event node used by the TF790 target project.
+// Default touchscreen event node on the TF790.
 const DEFAULT_INPUT_PATH: &str = "/dev/input/event0";
 
 #[derive(Clone, Copy)]
