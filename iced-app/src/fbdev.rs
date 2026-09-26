@@ -30,6 +30,8 @@ const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
 // LCD brightness ioctl command IDs from the Allwinner display-engine UAPI.
 const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
 const DISP_LCD_GET_BRIGHTNESS: libc::Ioctl = 0x103;
+// The vendor brightness ioctl uses raw 0..=255; zero requests backlight-off (device effect unverified).
+const SCREEN_OFF_BRIGHTNESS_RAW: u32 = 0;
 
 #[repr(C)]
 struct FbVarScreeninfo {
@@ -122,11 +124,29 @@ impl Panel {
             .map(|brightness| brightness_percent_from_raw(brightness.original_raw))
     }
 
-    pub fn set_brightness_percent(&self, percent: u32) -> io::Result<()> {
-        if let Some(brightness) = &self.brightness {
+    pub fn set_brightness_percent(&mut self, percent: u32) -> io::Result<()> {
+        if let Some(brightness) = &mut self.brightness {
             brightness.set_percent(percent.clamp(MIN_BRIGHTNESS_PERCENT, 100))?;
         }
         Ok(())
+    }
+
+    pub fn screen_is_off(&self) -> bool {
+        self.brightness
+            .as_ref()
+            .is_some_and(DisplayBrightness::screen_is_off)
+    }
+
+    pub fn toggle_screen_power(&mut self) -> io::Result<()> {
+        self.brightness
+            .as_mut()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "LCD brightness control is unavailable",
+                )
+            })?
+            .toggle_screen_power()
     }
 
     fn layout_size(&self) -> Size<f32> {
@@ -217,6 +237,8 @@ impl Panel {
 struct DisplayBrightness {
     device: File,
     original_raw: u32,
+    wake_raw: u32,
+    screen_is_off: bool,
 }
 
 impl DisplayBrightness {
@@ -226,14 +248,42 @@ impl DisplayBrightness {
             .write(true)
             .open("/dev/disp")?;
         let original_raw = get_brightness_raw(&device)?;
+        // If started with brightness zero, use the UI's existing 5% minimum as the wake fallback.
+        let wake_raw = original_raw.max(brightness_raw_from_percent(MIN_BRIGHTNESS_PERCENT));
         Ok(Self {
             device,
             original_raw,
+            wake_raw,
+            screen_is_off: original_raw == SCREEN_OFF_BRIGHTNESS_RAW,
         })
     }
 
-    fn set_percent(&self, percent: u32) -> io::Result<()> {
-        set_brightness_raw(&self.device, brightness_raw_from_percent(percent))
+    fn set_percent(&mut self, percent: u32) -> io::Result<()> {
+        let raw = brightness_raw_from_percent(percent);
+        if !self.screen_is_off {
+            set_brightness_raw(&self.device, raw)?;
+        }
+        self.wake_raw = raw;
+        Ok(())
+    }
+
+    fn toggle_screen_power(&mut self) -> io::Result<()> {
+        if self.screen_is_off {
+            set_brightness_raw(&self.device, self.wake_raw)?;
+            self.screen_is_off = false;
+        } else {
+            let current_raw = get_brightness_raw(&self.device)?;
+            if current_raw != SCREEN_OFF_BRIGHTNESS_RAW {
+                self.wake_raw = current_raw;
+            }
+            set_brightness_raw(&self.device, SCREEN_OFF_BRIGHTNESS_RAW)?;
+            self.screen_is_off = true;
+        }
+        Ok(())
+    }
+
+    fn screen_is_off(&self) -> bool {
+        self.screen_is_off
     }
 }
 

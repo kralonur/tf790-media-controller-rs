@@ -31,12 +31,13 @@ const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
 const MIN_POSITION_INTERVAL_MS: u64 = 100;
 const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
 
-enum TouchUpdate {
-    Frame {
+enum InputUpdate {
+    TouchFrame {
         x: u32,
         y: u32,
         pressed: Option<bool>,
     },
+    ScreenPowerPressed,
     Error(String),
 }
 
@@ -156,6 +157,22 @@ impl RenderTarget {
         }
     }
 
+    fn screen_is_off(&self) -> bool {
+        match self {
+            Self::Ppm(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(panel) => panel.screen_is_off(),
+        }
+    }
+
+    fn toggle_screen_power(&mut self) -> Result<(), IoError> {
+        match self {
+            Self::Ppm(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(panel) => panel.toggle_screen_power(),
+        }
+    }
+
     fn render(&mut self, app: &App, cursor: mouse::Cursor) -> Result<(), IoError> {
         match self {
             Self::Ppm(path) => {
@@ -255,10 +272,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let panel = fbdev::Panel::open()?;
             let size = panel.size();
-            let touch_events = input::start(size.width, size.height)?;
+            let input_events = input::start(size.width, size.height)?;
             render_connected_state(
                 RenderTarget::Framebuffer(Box::new(panel)),
-                Some(touch_events),
+                Some(input_events),
                 true,
             )
         }
@@ -305,7 +322,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
 
 fn render_connected_state(
     mut target: RenderTarget,
-    touch_events: Option<tokio::sync::mpsc::Receiver<TouchUpdate>>,
+    input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
     let endpoints = ConnectionEndpoints::from_env(ARTWORK_SIZE, ARTWORK_SIZE)?;
@@ -322,7 +339,7 @@ fn render_connected_state(
         .block_on(render_connection(
             endpoints,
             target,
-            touch_events,
+            input_events,
             watch_updates,
             initial_app,
             interval,
@@ -334,7 +351,7 @@ fn render_connected_state(
 async fn render_connection(
     mut endpoints: ConnectionEndpoints,
     mut target: RenderTarget,
-    mut touch_events: Option<tokio::sync::mpsc::Receiver<TouchUpdate>>,
+    mut input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
     initial_app: App,
     position_interval: Duration,
@@ -409,14 +426,20 @@ async fn render_connection(
                     .into());
                 }
             },
-            touch = async {
-                if let Some(receiver) = touch_events.as_mut() {
+            device_update = async {
+                if let Some(receiver) = input_events.as_mut() {
                     receiver.recv().await
                 } else {
                     std::future::pending().await
                 }
-            } => match touch {
-                Some(TouchUpdate::Frame { x, y, pressed }) => {
+            } => match device_update {
+                Some(InputUpdate::TouchFrame { x, y, pressed }) => {
+                    if target.screen_is_off() {
+                        down = false;
+                        last_point = None;
+                        cursor = mouse::Cursor::Unavailable;
+                        continue;
+                    }
                     let point = Point::new(x as f32, y as f32);
                     let mut events = Vec::with_capacity(2);
                     if last_point != Some(point) {
@@ -498,8 +521,23 @@ async fn render_connection(
                         last_point = Some(point);
                     }
                 }
-                Some(TouchUpdate::Error(error)) => return Err(IoError::other(error).into()),
-                None => touch_events = None,
+                Some(InputUpdate::ScreenPowerPressed) => {
+                    if down
+                        && let (RenderTarget::Framebuffer(panel), Some(app)) =
+                            (&mut target, current_app.as_ref())
+                    {
+                        let release = [event::Event::Mouse(mouse::Event::ButtonReleased(
+                            mouse::Button::Left,
+                        ))];
+                        let _ = panel.update(app, &release, mouse::Cursor::Unavailable);
+                    }
+                    down = false;
+                    last_point = None;
+                    cursor = mouse::Cursor::Unavailable;
+                    target.toggle_screen_power()?;
+                }
+                Some(InputUpdate::Error(error)) => return Err(IoError::other(error).into()),
+                None => input_events = None,
             },
             _ = position_updates.tick() => {
                 if let Some(app) = current_app.as_mut() {

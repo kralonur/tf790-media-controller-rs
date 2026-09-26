@@ -7,12 +7,14 @@ use std::{
 use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
-use crate::TouchUpdate;
+use crate::InputUpdate;
 
-// One queued event bounds stale touch input while the render loop catches up.
-const TOUCH_EVENT_QUEUE_CAPACITY: usize = 1;
-// Default touchscreen event node on the TF790.
+// One queued input event bounds stale touch input while the render loop catches up.
+const INPUT_EVENT_QUEUE_CAPACITY: usize = 1;
+// The TF790 exposes touch on event0 and its AXP2101 power key on event1.
 const DEFAULT_INPUT_PATH: &str = "/dev/input/event0";
+const DEFAULT_POWER_BUTTON_PATH: &str = "/dev/input/event1";
+const POWER_BUTTON_INPUT_ENV: &str = "TF790_POWER_INPUT";
 
 #[derive(Clone, Copy)]
 struct AxisRange {
@@ -58,7 +60,7 @@ impl TouchReader {
         })
     }
 
-    fn read_events(&mut self, sender: Sender<TouchUpdate>) -> io::Result<()> {
+    fn read_events(&mut self, sender: Sender<InputUpdate>) -> io::Result<()> {
         let Self {
             device,
             x_range,
@@ -92,7 +94,7 @@ impl TouchReader {
                         let next_pressed = pending_pressed.take();
                         let state_changed = next_pressed.is_some_and(|value| value != pressed);
                         if state_changed || (pressed && position_changed) {
-                            let input = TouchUpdate::Frame {
+                            let input = InputUpdate::TouchFrame {
                                 x: map_axis(*raw_x, *x_range, *width),
                                 y: map_axis(*raw_y, *y_range, *height),
                                 pressed: next_pressed.filter(|value| *value != pressed),
@@ -113,16 +115,84 @@ impl TouchReader {
     }
 }
 
-pub fn start(width: u32, height: u32) -> io::Result<Receiver<TouchUpdate>> {
-    let mut reader = TouchReader::open(width, height)?;
-    let (sender, receiver) = mpsc::channel(TOUCH_EVENT_QUEUE_CAPACITY);
-    let error_sender = sender.clone();
+struct PowerButtonReader {
+    device: Device,
+}
+
+impl PowerButtonReader {
+    fn open() -> io::Result<Self> {
+        let path = std::env::var_os(POWER_BUTTON_INPUT_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_POWER_BUTTON_PATH));
+        let mut device = Device::open(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("open power-button input {}: {error}", path.display()),
+            )
+        })?;
+        let has_power_key = device
+            .supported_keys()
+            .is_some_and(|keys| keys.contains(KeyCode::KEY_POWER));
+        if !has_power_key {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "power-button input {} does not emit KEY_POWER",
+                    path.display()
+                ),
+            ));
+        }
+        device.set_nonblocking(false)?;
+        // Own the key while the UI runs so vendor userspace cannot toggle the screen twice.
+        device.grab()?;
+
+        Ok(Self { device })
+    }
+
+    fn read_events(&mut self, sender: Sender<InputUpdate>) -> io::Result<()> {
+        loop {
+            for event in self.device.fetch_events()? {
+                // EV_KEY value 1 is a press; ignore release and autorepeat events.
+                if event.event_type() == EventType::KEY
+                    && event.code() == KeyCode::KEY_POWER.0
+                    && event.value() == 1
+                    && sender
+                        .blocking_send(InputUpdate::ScreenPowerPressed)
+                        .is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub fn start(width: u32, height: u32) -> io::Result<Receiver<InputUpdate>> {
+    let mut touch_reader = TouchReader::open(width, height)?;
+    let mut power_button_reader = PowerButtonReader::open()?;
+    let (sender, receiver) = mpsc::channel(INPUT_EVENT_QUEUE_CAPACITY);
+
+    let touch_sender = sender.clone();
+    let touch_error_sender = sender.clone();
     drop(
         thread::Builder::new()
             .name("tf790-touch".to_owned())
             .spawn(move || {
-                if let Err(error) = reader.read_events(sender) {
-                    let _ = error_sender.blocking_send(TouchUpdate::Error(error.to_string()));
+                if let Err(error) = touch_reader.read_events(touch_sender) {
+                    let _ = touch_error_sender.blocking_send(InputUpdate::Error(error.to_string()));
+                }
+            })?,
+    );
+
+    let button_sender = sender.clone();
+    let button_error_sender = sender.clone();
+    drop(
+        thread::Builder::new()
+            .name("tf790-power-button".to_owned())
+            .spawn(move || {
+                if let Err(error) = power_button_reader.read_events(button_sender) {
+                    let _ =
+                        button_error_sender.blocking_send(InputUpdate::Error(error.to_string()));
                 }
             })?,
     );
