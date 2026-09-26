@@ -61,6 +61,21 @@
             runtimeInputs = [ zig ];
             text = ''exec zig ar "$@"'';
           };
+          networkTools =
+            if pkgs.stdenv.hostPlatform.isLinux then
+              [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gawk
+                pkgs.gnugrep
+                pkgs.glibc.bin
+                pkgs.iproute2
+                pkgs.iputils
+                pkgs.shellcheck
+                pkgs.util-linux
+              ]
+            else
+              [ ];
 
           buildArm = pkgs.writeShellApplication {
             name = "build-arm";
@@ -103,7 +118,14 @@
               pkgs.gnumake
               pkgs.perl
               pkgs.pkg-config
-            ];
+            ] ++ networkTools;
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              echo "TF790 USB namespace tools (require sudo):"
+              echo "  sudo --preserve-env=PATH ./dev/net-up.sh"
+              echo "  sudo --preserve-env=PATH ./dev/net-status.sh"
+              echo "  sudo --preserve-env=PATH ./dev/net-exec.sh COMMAND [ARGS...]"
+              echo "  sudo --preserve-env=PATH ./dev/net-down.sh"
+            '';
           };
         }
       );
