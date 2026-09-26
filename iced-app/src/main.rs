@@ -2,6 +2,8 @@
 mod fbdev;
 #[cfg(target_os = "linux")]
 mod input;
+#[cfg(target_os = "linux")]
+mod layer;
 mod preview;
 
 use std::{
@@ -350,9 +352,15 @@ async fn render_connection(
         position_interval,
     );
     position_updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
+            result = &mut shutdown => {
+                result?;
+                return Ok(());
+            }
             event = session.receive() => match event {
                 Some(SessionEvent::Connecting) => {
                     if let Some(app) = current_app.as_mut() {
@@ -516,6 +524,22 @@ async fn render_connection(
                 None => input_open = false,
             }
         }
+    }
+}
+
+async fn shutdown_signal() -> Result<(), IoError> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 

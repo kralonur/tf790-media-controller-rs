@@ -16,7 +16,7 @@ use iced_runtime::{
 };
 use iced_widget::Theme;
 
-use crate::{App, Message};
+use crate::{App, Message, layer::DisplayLayer};
 
 // The TF790 panel's geometry, used only when FBIOGET_VSCREENINFO is unavailable.
 const DEFAULT_WIDTH: u32 = 1600;
@@ -44,6 +44,7 @@ struct FbVarScreeninfo {
 }
 
 pub struct Panel {
+    _display_layer: DisplayLayer,
     _device: File,
     pixels: NonNull<u32>,
     bytes: usize,
@@ -75,6 +76,7 @@ impl Panel {
             .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<u32>()))
             .and_then(|buffer| buffer.checked_mul(FRAMEBUFFER_BUFFER_COUNT))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid panel geometry"))?;
+        let display_layer = DisplayLayer::activate()?;
 
         // SAFETY: `device` is an open framebuffer node and `bytes` covers the two 32-bit
         // TF790 panel buffers. The mapping is kept alive with `device` and unmapped in Drop.
@@ -98,6 +100,7 @@ impl Panel {
         };
 
         Ok(Self {
+            _display_layer: display_layer,
             _device: device,
             pixels,
             bytes,

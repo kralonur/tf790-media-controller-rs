@@ -11,8 +11,9 @@ media-client = { path = "../media-client" }
 media-model = { path = "../media-model" }
 media-protocol = { path = "../media-protocol" }
 png = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = { workspace = true }
 libc = { workspace = true }
+libloading = { workspace = true }
