@@ -15,7 +15,7 @@ use iced_runtime::{
     },
     user_interface::{self, UserInterface},
 };
-use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Theme};
+use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Theme, opaque};
 use image::imageops::FilterType;
 use media_protocol::{ClientCommand, StateSnapshot as State};
 
@@ -1882,11 +1882,15 @@ impl App {
             settings_content = settings_content.push(transport_row);
             let settings_card_w = self.screen.settings_card_width();
             let settings_card_h = self.screen.settings_card_height();
-            let settings = card(settings_content)
-                .padding(18)
-                .width(Length::Fixed(settings_card_w))
-                .height(Length::Fixed(settings_card_h))
-                .id("tf790.settings");
+            // Keep presses inside the card: the layer above the panel is otherwise transparent to
+            // events, so a slider in the popover would also drive the seek bar underneath it.
+            let settings = opaque(
+                card(settings_content)
+                    .padding(18)
+                    .width(Length::Fixed(settings_card_w))
+                    .height(Length::Fixed(settings_card_h))
+                    .id("tf790.settings"),
+            );
             let overlay = Container::new(settings)
                 .width(Length::Fill)
                 .height(Length::Fill)
