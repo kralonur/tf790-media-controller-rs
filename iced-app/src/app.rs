@@ -19,25 +19,59 @@ use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Th
 use image::imageops::FilterType;
 use media_protocol::{ClientCommand, StateSnapshot as State};
 
-// The layout is authored against the TF790 panel's native geometry.
-const SCREEN_WIDTH: usize = 1600;
-const SCREEN_HEIGHT: usize = 600;
 // Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
 // The seek slider uses one step per one-tenth of a percent.
 pub const SEEK_STEPS: u32 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+// The layout is authored against this canvas and scaled to whatever the panel reports.
 pub struct Screen {
     pub width: usize,
     pub height: usize,
 }
 
+impl Screen {
+    pub const CANVAS_WIDTH: usize = 1600;
+    pub const CANVAS_HEIGHT: usize = 600;
+}
+
+// Physical panel size from the framebuffer, plus the uniform factor that maps the design canvas
+// onto it. A panel with a different aspect ratio is letterboxed inside the logical area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+}
+
+impl PanelGeometry {
+    pub fn new(width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let scale = (width as f32 / Screen::CANVAS_WIDTH as f32)
+            .min(height as f32 / Screen::CANVAS_HEIGHT as f32);
+        Self {
+            width,
+            height,
+            scale: if scale > 0.0 { scale } else { 1.0 },
+        }
+    }
+
+    // Layout space the UI is built in; never smaller than the canvas.
+    pub fn logical_size(self) -> Size<f32> {
+        Size::new(
+            (self.width as f32 / self.scale).ceil(),
+            (self.height as f32 / self.scale).ceil(),
+        )
+    }
+}
+
 impl Default for Screen {
     fn default() -> Self {
         Self {
-            width: SCREEN_WIDTH,
-            height: SCREEN_HEIGHT,
+            width: Self::CANVAS_WIDTH,
+            height: Self::CANVAS_HEIGHT,
         }
     }
 }
@@ -53,12 +87,12 @@ impl Screen {
 
     #[inline]
     pub fn scale_x(self, px: f32) -> f32 {
-        (px * self.width as f32 / SCREEN_WIDTH as f32).round()
+        (px * self.width as f32 / Screen::CANVAS_WIDTH as f32).round()
     }
 
     #[inline]
     pub fn scale_y(self, px: f32) -> f32 {
-        (px * self.height as f32 / SCREEN_HEIGHT as f32).round()
+        (px * self.height as f32 / Screen::CANVAS_HEIGHT as f32).round()
     }
 
     pub fn artwork_width(self) -> f32 {
@@ -145,10 +179,10 @@ impl DamageSet {
         previous: &LayoutBounds,
         current: &LayoutBounds,
         cursor: mouse::Cursor,
-        screen: Screen,
+        logical: Size<f32>,
     ) -> Vec<Rectangle> {
         if self.contains(DAMAGE_FULL) {
-            return vec![screen.rect()];
+            return vec![Rectangle::new(Point::ORIGIN, logical)];
         }
 
         let mut regions = Vec::new();
@@ -216,7 +250,7 @@ impl DamageSet {
             regions.push(*current_rect);
         }
 
-        merge_regions(regions, screen)
+        merge_regions(regions, logical)
     }
 }
 
@@ -370,12 +404,13 @@ pub struct App {
     pending_transport: Option<TransportMode>,
     brightness_percent: u32,
     brightness_available: bool,
+    geometry: PanelGeometry,
     screen: Screen,
 }
 
 impl App {
     pub fn new(
-        screen: Screen,
+        geometry: PanelGeometry,
         transport: TransportMode,
         available_transports: [bool; 2],
         brightness_percent: u32,
@@ -392,7 +427,7 @@ impl App {
             position_anchor: None,
             accent: Accent::default(),
             backdrop: BackdropColors::default(),
-            background: background_pixels(screen, BackdropColors::default()),
+            background: background_pixels(geometry, BackdropColors::default()),
             artwork: None,
             settings_open: false,
             transport,
@@ -400,12 +435,20 @@ impl App {
             pending_transport: None,
             brightness_percent,
             brightness_available,
-            screen,
+            geometry,
+            screen: Screen {
+                width: Screen::CANVAS_WIDTH,
+                height: Screen::CANVAS_HEIGHT,
+            },
         }
     }
 
     pub fn screen(&self) -> Screen {
         self.screen
+    }
+
+    pub fn geometry(&self) -> PanelGeometry {
+        self.geometry
     }
 
     pub fn state(&self) -> Option<&State> {
@@ -986,15 +1029,15 @@ fn transport(
     }
 }
 
-fn background_pixels(screen: Screen, colors: BackdropColors) -> Vec<u32> {
+fn background_pixels(geometry: PanelGeometry, colors: BackdropColors) -> Vec<u32> {
     let tint = |rgb: [u8; 3], strength: f32| rgb.map(|channel| f32::from(channel) * strength);
     let left_ink = tint(colors.left, 0.54);
     let top_ink = tint(colors.top, 0.40);
     let art_ink = tint(colors.lower, 0.22);
     let halo_ink = tint(colors.top, 0.16);
     let bottom_ink = tint(colors.left, 0.43);
-    let sw = screen.width;
-    let sh = screen.height;
+    let sw = geometry.width as usize;
+    let sh = geometry.height as usize;
     let swf = sw as f32;
     let shf = sh as f32;
     let mut pixels = Vec::with_capacity(sw * sh);
@@ -1068,31 +1111,44 @@ type PixelBounds = (usize, usize, usize, usize);
 fn composite_region(
     pixels: &mut [u32],
     (x0, y0, x1, y1): PixelBounds,
-    screen: Screen,
+    geometry: PanelGeometry,
     background: &[u32],
 ) {
     for y in y0..y1 {
         for x in x0..x1 {
-            let index = y * screen.width + x;
+            let index = y * geometry.width as usize + x;
             pixels[index] = composite_pixel(pixels[index], background[index]);
         }
     }
 }
 
-fn pixel_bounds(rect: Rectangle, screen: Screen) -> PixelBounds {
-    let x0 = rect.x.floor().max(0.0) as usize;
-    let y0 = rect.y.floor().max(0.0) as usize;
-    let x1 = (rect.x + rect.width).ceil().clamp(0.0, screen.width as f32) as usize;
-    let y1 = (rect.y + rect.height)
+// Map a layout rectangle (canvas units) onto the physical panel.
+fn pixel_bounds(rect: Rectangle, geometry: PanelGeometry) -> PixelBounds {
+    let scale = geometry.scale;
+    let x0 = (rect.x * scale).floor().max(0.0) as usize;
+    let y0 = (rect.y * scale).floor().max(0.0) as usize;
+    let x1 = ((rect.x + rect.width) * scale)
         .ceil()
-        .clamp(0.0, screen.height as f32) as usize;
+        .clamp(0.0, geometry.width as f32) as usize;
+    let y1 = ((rect.y + rect.height) * scale)
+        .ceil()
+        .clamp(0.0, geometry.height as f32) as usize;
     (x0, y0, x1, y1)
 }
 
-fn merge_regions(regions: Vec<Rectangle>, screen: Screen) -> Vec<Rectangle> {
+// Bounds inside the layout space, used only to merge overlapping damage.
+fn layout_bounds(rect: Rectangle, logical: Size<f32>) -> PixelBounds {
+    let x0 = rect.x.floor().max(0.0) as usize;
+    let y0 = rect.y.floor().max(0.0) as usize;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, logical.width) as usize;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, logical.height) as usize;
+    (x0, y0, x1, y1)
+}
+
+fn merge_regions(regions: Vec<Rectangle>, logical: Size<f32>) -> Vec<Rectangle> {
     let mut merged: Vec<PixelBounds> = Vec::new();
     for region in regions {
-        let mut bounds = pixel_bounds(region, screen);
+        let mut bounds = layout_bounds(region, logical);
         if bounds.0 >= bounds.2 || bounds.1 >= bounds.3 {
             continue;
         }
@@ -1190,7 +1246,7 @@ impl App {
             return false;
         }
         self.backdrop = backdrop;
-        self.background = background_pixels(self.screen, backdrop);
+        self.background = background_pixels(self.geometry, backdrop);
         true
     }
 
@@ -1722,7 +1778,7 @@ impl App {
         let base = Container::new(content)
             .width(Length::Fill)
             .height(Length::Fill);
-        if self.settings_open {
+        let canvas: Element<'_, Message, Theme, Renderer> = if self.settings_open {
             let mut settings_content = Column::new()
                 .spacing(10)
                 .push(
@@ -1803,7 +1859,16 @@ impl App {
                 .into()
         } else {
             base.into()
-        }
+        };
+        // The panel may not share the canvas aspect ratio; center the canvas and letterbox.
+        Container::new(
+            Container::new(canvas)
+                .width(Length::Fixed(Screen::CANVAS_WIDTH as f32))
+                .height(Length::Fixed(Screen::CANVAS_HEIGHT as f32)),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
     }
 
     pub fn handle(&mut self, message: Message) -> Option<ClientCommand> {
@@ -2053,15 +2118,15 @@ pub struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    pub fn new(screen: Screen) -> Self {
+    pub fn new(geometry: PanelGeometry) -> Self {
         Self {
-            pixels: vec![0; screen.width * screen.height],
+            pixels: vec![0; geometry.width as usize * geometry.height as usize],
             layout: LayoutBounds::default(),
-            clip_mask: tiny_skia::Mask::new(screen.width as u32, screen.height as u32)
+            clip_mask: tiny_skia::Mask::new(geometry.width, geometry.height)
                 .expect("clip mask matches the panel geometry"),
             viewport: iced_renderer::graphics::Viewport::with_physical_size(
-                Size::new(screen.width as u32, screen.height as u32),
-                1.0,
+                Size::new(geometry.width, geometry.height),
+                geometry.scale,
             ),
         }
     }
@@ -2078,8 +2143,9 @@ pub fn draw(
     cursor: mouse::Cursor,
     damage: DamageSet,
 ) -> user_interface::Cache {
-    let screen = app.screen;
-    let mut ui = UserInterface::build(app.view(), screen.size(), cache, renderer);
+    let geometry = app.geometry();
+    let logical = geometry.logical_size();
+    let mut ui = UserInterface::build(app.view(), logical, cache, renderer);
     let redraw = [iced_runtime::core::event::Event::Window(
         iced_runtime::core::window::Event::RedrawRequested(Instant::now()),
     )];
@@ -2089,7 +2155,7 @@ pub fn draw(
     ui.draw(renderer, &Theme::Dark, &renderer::Style::default(), cursor);
     let mut current_layout = LayoutBounds::default();
     ui.operate(renderer, &mut current_layout);
-    let regions = damage.regions(&frame.layout, &current_layout, cursor, screen);
+    let regions = damage.regions(&frame.layout, &current_layout, cursor, logical);
     let cache = ui.into_cache();
     if regions.is_empty() {
         return cache;
@@ -2097,8 +2163,8 @@ pub fn draw(
 
     let mut pixmap = tiny_skia::PixmapMut::from_bytes(
         bytemuck::cast_slice_mut(&mut frame.pixels),
-        screen.width as u32,
-        screen.height as u32,
+        geometry.width,
+        geometry.height,
     )
     .expect("offscreen pixel map matches the panel geometry");
     renderer.draw(
@@ -2112,13 +2178,13 @@ pub fn draw(
     for region in &regions {
         composite_region(
             &mut frame.pixels,
-            pixel_bounds(*region, screen),
-            screen,
+            pixel_bounds(*region, geometry),
+            geometry,
             &app.background,
         );
     }
     for region in &regions {
-        let (x0, y0, x1, y1) = pixel_bounds(*region, screen);
+        let (x0, y0, x1, y1) = pixel_bounds(*region, geometry);
         blit(&frame.pixels, x0, y0, x1, y1);
     }
     frame.layout = current_layout;

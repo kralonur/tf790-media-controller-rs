@@ -14,8 +14,8 @@ use std::{
 };
 
 use iced_fbdev_experiment::app::{
-    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, SEEK_STEPS, Screen, TransportMode, draw,
-    input_damage, message_damage,
+    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen,
+    TransportMode, draw, input_damage, message_damage,
 };
 use iced_renderer::Renderer;
 use iced_runtime::{
@@ -157,14 +157,13 @@ fn position_interval() -> Result<Duration, IoError> {
 }
 
 impl RenderTarget {
-    fn screen(&self) -> Screen {
+    fn geometry(&self) -> PanelGeometry {
         match self {
-            Self::Ppm(_) => Screen::default(),
+            Self::Ppm(_) => {
+                PanelGeometry::new(Screen::CANVAS_WIDTH as u32, Screen::CANVAS_HEIGHT as u32)
+            }
             #[cfg(target_os = "linux")]
-            Self::Framebuffer(target) => Screen {
-                width: target.panel.width() as usize,
-                height: target.panel.height() as usize,
-            },
+            Self::Framebuffer(target) => target.panel.geometry(),
         }
     }
 
@@ -296,7 +295,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .into());
             }
             let mut app = App::new(
-                Screen::default(),
+                PanelGeometry::new(Screen::CANVAS_WIDTH as u32, Screen::CANVAS_HEIGHT as u32),
                 TransportMode::Wifi,
                 [true, true],
                 DEMO_VOLUME_PERCENT,
@@ -331,7 +330,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(USAGE.into());
             }
             let mut app = App::new(
-                Screen::default(),
+                PanelGeometry::new(Screen::CANVAS_WIDTH as u32, Screen::CANVAS_HEIGHT as u32),
                 TransportMode::Wifi,
                 [false, false],
                 DEMO_VOLUME_PERCENT,
@@ -365,16 +364,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(USAGE.into());
             }
             let panel = fbdev::Panel::open()?;
-            let size = panel.size();
-            let input_events = input::start(size.width, size.height)?;
+            // Touch arrives in panel pixels; the layout is authored in canvas units.
+            let input_events =
+                input::start(Screen::CANVAS_WIDTH as u32, Screen::CANVAS_HEIGHT as u32)?;
+            let panel_geometry = panel.geometry();
             render_connected_state(
                 RenderTarget::Framebuffer(Box::new(FramebufferTarget {
                     panel,
                     renderer: Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
-                    frame: FrameBuffer::new(Screen {
-                        width: size.width as usize,
-                        height: size.height as usize,
-                    }),
+                    frame: FrameBuffer::new(panel_geometry),
                     cache: user_interface::Cache::new(),
                 })),
                 Some(input_events),
@@ -427,10 +425,14 @@ fn render_connected_state(
     input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let endpoints = ConnectionEndpoints::from_env(ARTWORK_SIZE, ARTWORK_SIZE)?;
+    let geometry = target.geometry();
+    // Request artwork at the size the panel will actually show it.
+    let artwork_size = (ARTWORK_SIZE as f32 * geometry.scale).round().max(1.0) as u32;
+    let endpoints = ConnectionEndpoints::from_env(artwork_size, artwork_size)?;
     let interval = position_interval()?;
+    let geometry = target.geometry();
     let mut initial_app = App::new(
-        target.screen(),
+        geometry,
         endpoints.selected,
         endpoints.available(),
         target.brightness_percent().unwrap_or(70),

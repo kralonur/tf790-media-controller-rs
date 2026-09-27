@@ -5,10 +5,12 @@ use std::{
     ptr::NonNull,
 };
 
-use iced_fbdev_experiment::app::{self, App, DamageSet, FrameBuffer, MIN_BRIGHTNESS_PERCENT};
+use iced_fbdev_experiment::app::{
+    self, App, DamageSet, FrameBuffer, MIN_BRIGHTNESS_PERCENT, PanelGeometry,
+};
 use iced_renderer::Renderer;
 use iced_runtime::{
-    core::{Font, Pixels, Size, mouse},
+    core::{Font, Pixels, mouse},
     user_interface,
 };
 
@@ -58,14 +60,6 @@ impl Panel {
             .write(true)
             .open(FRAMEBUFFER_DEVICE)?;
         let (width, height) = query_screen_resolution(&device);
-        if width != DEFAULT_WIDTH || height != DEFAULT_HEIGHT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "expected TF790 framebuffer {DEFAULT_WIDTH}x{DEFAULT_HEIGHT}, found {width}x{height}"
-                ),
-            ));
-        }
         let bytes = usize::try_from(width)
             .ok()
             .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
@@ -106,16 +100,8 @@ impl Panel {
         })
     }
 
-    pub fn size(&self) -> Size<u32> {
-        Size::new(self.width, self.height)
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
+    pub fn geometry(&self) -> PanelGeometry {
+        PanelGeometry::new(self.width, self.height)
     }
 
     pub fn brightness_percent(&self) -> Option<u32> {
@@ -186,9 +172,9 @@ impl Drop for Panel {
 
 pub fn write(app: &App) -> io::Result<()> {
     let mut panel = Panel::open()?;
-    let screen = app.screen();
+    let geometry = app.geometry();
     let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
-    let mut frame = FrameBuffer::new(screen);
+    let mut frame = FrameBuffer::new(geometry);
     let _ = app::draw(
         app,
         user_interface::Cache::new(),
