@@ -4,7 +4,7 @@
 // with it rather than restyled for lints.
 #![allow(clippy::manual_range_contains)]
 
-use std::{borrow::Cow, io, sync::OnceLock, time::Instant};
+use std::{borrow::Cow, io, time::Instant};
 
 use iced_renderer::Renderer;
 use iced_runtime::{
@@ -571,10 +571,12 @@ fn title_font() -> Font {
 }
 
 pub fn load_fonts() -> io::Result<()> {
-    iced_renderer::graphics::text::font_system()
+    let mut font_system = iced_renderer::graphics::text::font_system()
         .write()
-        .map_err(|_| io::Error::other("font system lock is poisoned"))?
-        .load_font(Cow::Borrowed(include_bytes!("../assets/NotoSans-Bold.ttf")));
+        .map_err(|_| io::Error::other("font system lock is poisoned"))?;
+    font_system.load_font(Cow::Borrowed(include_bytes!("../assets/NotoSans-Bold.ttf")));
+    // Transport and status glyphs, so the panel draws no icon bitmaps of its own.
+    font_system.load_font(Cow::Borrowed(include_bytes!("../assets/Tf790Icons.ttf")));
     Ok(())
 }
 
@@ -769,11 +771,15 @@ fn control(
     let enabled = message.is_some();
     let mut content = Row::new().spacing(10).align_y(Alignment::Center);
     if let Some(icon) = icon {
-        content = content.push(
-            Image::new(transport_icon(icon, !enabled))
-                .width(Length::Fixed(32.0))
-                .height(Length::Fixed(32.0)),
-        );
+        content = content.push(icon_box(
+            icon,
+            28.0,
+            if enabled {
+                color(231, 239, 243)
+            } else {
+                color(139, 151, 158)
+            },
+        ));
     }
     let b = Button::new(
         Container::new(
@@ -862,166 +868,48 @@ enum TransportIcon {
     Gear,
     SoundWave,
     Wifi,
-    Spotify,
+    Usb,
+    Disconnected,
 }
 
-fn transport_icon(icon: TransportIcon, disabled: bool) -> iced_runtime::core::image::Handle {
-    static ICONS: OnceLock<[iced_runtime::core::image::Handle; 20]> = OnceLock::new();
-    let icons = ICONS.get_or_init(|| {
-        let kinds = [
-            TransportIcon::Previous,
-            TransportIcon::Play,
-            TransportIcon::Pause,
-            TransportIcon::Next,
-            TransportIcon::Speaker,
-            TransportIcon::Muted,
-            TransportIcon::Gear,
-            TransportIcon::SoundWave,
-            TransportIcon::Wifi,
-            TransportIcon::Spotify,
-        ];
-        std::array::from_fn(|index| make_transport_icon(kinds[index / 2], index % 2 == 1))
-    });
-    icons[icon as usize * 2 + usize::from(disabled)].clone()
+// The bundled icon face carries exactly the glyphs the panel uses.
+fn icons_font() -> Font {
+    Font::with_name("TF790 Icons")
 }
 
-fn make_transport_icon(icon: TransportIcon, disabled: bool) -> iced_runtime::core::image::Handle {
-    let ink = if disabled {
-        [139, 151, 158]
-    } else if matches!(icon, TransportIcon::Play | TransportIcon::Pause) {
-        [14, 35, 32]
-    } else if matches!(icon, TransportIcon::SoundWave | TransportIcon::Wifi) {
-        [248, 235, 140]
-    } else {
-        [231, 239, 243]
-    };
-    let mut pixels = vec![0; 56 * 56 * 4];
-    for y in 0..56 {
-        for x in 0..56 {
-            let mut coverage = 0;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
-                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
-                    let filled = match icon {
-                        TransportIcon::Previous | TransportIcon::Next => {
-                            let px = if matches!(icon, TransportIcon::Next) {
-                                56.0 - px
-                            } else {
-                                px
-                            };
-                            (px >= 12.0 && px < 17.0 && (12.0..44.0).contains(&py))
-                                || (px >= 15.0
-                                    && px <= 41.0
-                                    && (py - 28.0).abs() <= (px - 15.0) * 16.0 / 26.0)
-                        }
-                        TransportIcon::Play => {
-                            px >= 16.0
-                                && px <= 43.0
-                                && (py - 28.0).abs() <= (43.0 - px) * 16.0 / 27.0
-                        }
-                        TransportIcon::Pause => {
-                            ((17.0..24.0).contains(&px) || (32.0..39.0).contains(&px))
-                                && (12.0..44.0).contains(&py)
-                        }
-                        TransportIcon::Speaker | TransportIcon::Muted => {
-                            let in_box = px >= 10.0 && px <= 18.0 && (py - 28.0).abs() <= 8.0;
-                            let in_cone = px >= 18.0
-                                && px <= 30.0
-                                && (py - 28.0).abs() <= 8.0 + (px - 18.0) * (8.0 / 12.0);
-                            let horn = in_box || in_cone;
-
-                            if matches!(icon, TransportIcon::Speaker) {
-                                let r1 = (px - 22.0).hypot(py - 28.0);
-                                let angle_ok = (py - 28.0).abs() <= (px - 24.0) * 1.1;
-                                let wave1 = px >= 33.0
-                                    && px <= 38.0
-                                    && angle_ok
-                                    && (13.0..=16.0).contains(&r1);
-                                let wave2 = px >= 39.0
-                                    && px <= 46.0
-                                    && angle_ok
-                                    && (19.5..=22.5).contains(&r1);
-                                horn || wave1 || wave2
-                            } else {
-                                let slash_dist =
-                                    ((py - 28.0) - (px - 24.0)).abs() / std::f32::consts::SQRT_2;
-                                let slash = slash_dist <= 1.8
-                                    && (9.0..=41.0).contains(&px)
-                                    && (13.0..=45.0).contains(&py);
-                                let gap = slash_dist <= 3.2 && (9.0..=32.0).contains(&px);
-                                (horn && !gap) || slash
-                            }
-                        }
-                        TransportIcon::Gear => {
-                            let cx = 28.0;
-                            let cy = 28.0;
-                            let r = (px - cx).hypot(py - cy);
-                            let angle = (py - cy).atan2(px - cx);
-                            let teeth = (6.0 * angle).cos();
-                            let outer_r = 17.5 + 4.5 * teeth.max(0.0);
-                            r <= outer_r && r >= 7.0 && (r <= 17.5 || teeth > 0.3)
-                        }
-                        TransportIcon::SoundWave => {
-                            let bars = [
-                                (13.0, 18.0, 22.0, 34.0),
-                                (21.0, 26.0, 14.0, 42.0),
-                                (29.0, 34.0, 18.0, 38.0),
-                                (37.0, 42.0, 24.0, 32.0),
-                            ];
-                            bars.iter().any(|&(x0, x1, y0, y1)| {
-                                let radius = (x1 - x0) / 2.0;
-                                let cx = (x0 + x1) / 2.0;
-                                if px >= x0 && px <= x1 {
-                                    if py >= y0 + radius && py <= y1 - radius {
-                                        return true;
-                                    }
-                                    if (px - cx).hypot(py - (y0 + radius)) <= radius {
-                                        return true;
-                                    }
-                                    if (px - cx).hypot(py - (y1 - radius)) <= radius {
-                                        return true;
-                                    }
-                                }
-                                false
-                            })
-                        }
-                        TransportIcon::Wifi => {
-                            let cx = 28.0;
-                            let cy = 42.0;
-                            let dot = (px - cx).hypot(py - cy) <= 3.2;
-                            let r = (px - cx).hypot(py - cy);
-                            let angle_ok = py <= cy && (px - cx).abs() <= (cy - py) * 1.15;
-                            let arc1 = angle_ok && (11.0..=14.5).contains(&r);
-                            let arc2 = angle_ok && (20.5..=24.0).contains(&r);
-                            let arc3 = angle_ok && (30.0..=33.5).contains(&r);
-                            dot || arc1 || arc2 || arc3
-                        }
-                        TransportIcon::Spotify => {
-                            let stripe =
-                                [(15.0, 12.0, 44.0), (22.0, 14.0, 42.0), (29.0, 17.0, 39.0)]
-                                    .iter()
-                                    .any(|(top, left, right)| {
-                                        px >= *left
-                                            && px <= *right
-                                            && (py - (top + (px - 28.0).powi(2) / 85.0)).abs() < 1.5
-                                    });
-                            (px - 28.0).hypot(py - 28.0) < 25.0 && !stripe
-                        }
-                    };
-                    coverage += u8::from(filled);
-                }
-            }
-            let offset = (y * 56 + x) * 4;
-            pixels[offset..offset + 3].copy_from_slice(if matches!(icon, TransportIcon::Spotify) {
-                &[67, 230, 159]
-            } else {
-                &ink
-            });
-            pixels[offset + 3] = (u16::from(coverage) * 255 / 16) as u8;
-        }
+fn icon_glyph(icon: TransportIcon) -> char {
+    match icon {
+        TransportIcon::Previous => '\u{f048}',
+        TransportIcon::Play => '\u{f04b}',
+        TransportIcon::Pause => '\u{f04c}',
+        TransportIcon::Next => '\u{f051}',
+        TransportIcon::Speaker => '\u{f057e}',
+        TransportIcon::Muted => '\u{f0581}',
+        TransportIcon::Gear => '\u{f013}',
+        TransportIcon::SoundWave => '\u{f147d}',
+        TransportIcon::Wifi => '\u{f1eb}',
+        TransportIcon::Usb => '\u{f287}',
+        TransportIcon::Disconnected => '\u{f0319}',
     }
-    iced_runtime::core::image::Handle::from_rgba(56, 56, pixels)
+}
+
+fn icon_text(icon: TransportIcon, size: f32, color: Color) -> Text<'static, Theme, Renderer> {
+    Text::new(icon_glyph(icon).to_string())
+        .font(icons_font())
+        .size(size)
+        .color(color)
+}
+
+// Nerd Font glyph ink is wider than its advance, so center it in a box of the intended size
+// instead of letting it bleed into the label beside it.
+fn icon_box(
+    icon: TransportIcon,
+    size: f32,
+    color: Color,
+) -> Container<'static, Message, Theme, Renderer> {
+    Container::new(icon_text(icon, size * 0.78, color))
+        .center_x(Length::Fixed(size))
+        .center_y(Length::Fixed(size))
 }
 
 fn transport(
@@ -1037,8 +925,15 @@ fn transport(
     } else {
         screen.secondary_button_diameter()
     };
+    let ink = if disabled {
+        color(139, 151, 158)
+    } else if primary {
+        color(14, 35, 32)
+    } else {
+        Color::WHITE
+    };
     let button = Button::new(
-        Container::new(Image::new(transport_icon(icon, disabled)))
+        Container::new(icon_text(icon, diameter * 0.42, ink))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -1465,9 +1360,11 @@ impl App {
             }
         };
 
-        let player_icon = Image::new(transport_icon(TransportIcon::SoundWave, false))
-            .width(Length::Fixed(self.screen.scale_y(36.0)))
-            .height(Length::Fixed(self.screen.scale_y(36.0)));
+        let player_icon = icon_box(
+            TransportIcon::SoundWave,
+            self.screen.scale_y(36.0),
+            accent_color,
+        );
         let player_label = if self.connected {
             if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
                 format!("{player_name}  ▾")
@@ -1509,23 +1406,19 @@ impl App {
                     .into()
             };
 
+        let (status_glyph, status_color) = if self.connected {
+            (
+                match self.transport {
+                    TransportMode::Usb => TransportIcon::Usb,
+                    TransportMode::Wifi => TransportIcon::Wifi,
+                },
+                accent_color,
+            )
+        } else {
+            (TransportIcon::Disconnected, color(139, 151, 158))
+        };
         let connection_icon: Element<'_, Message, Theme, Renderer> =
-            if self.connected && self.transport == TransportMode::Usb {
-                Container::new("")
-                    .width(Length::Fixed(self.screen.scale_y(12.0)))
-                    .height(Length::Fixed(self.screen.scale_y(12.0)))
-                    .style(move |_| {
-                        iced_widget::container::Style::default()
-                            .background(connected_color)
-                            .border(iced_runtime::core::border::rounded(6))
-                    })
-                    .into()
-            } else {
-                Image::new(transport_icon(TransportIcon::Wifi, !self.connected))
-                    .width(Length::Fixed(self.screen.scale_y(32.0)))
-                    .height(Length::Fixed(self.screen.scale_y(32.0)))
-                    .into()
-            };
+            icon_box(status_glyph, self.screen.scale_y(32.0), status_color).into();
         let status_indicator = Row::new()
             .spacing(10)
             .align_y(Alignment::Center)
@@ -1713,11 +1606,11 @@ impl App {
                 Row::new()
                     .spacing(18)
                     .align_y(Alignment::Center)
-                    .push(
-                        Image::new(transport_icon(TransportIcon::Speaker, false))
-                            .width(Length::Fixed(28.0))
-                            .height(Length::Fixed(28.0)),
-                    )
+                    .push(icon_text(
+                        TransportIcon::Speaker,
+                        26.0,
+                        color(231, 239, 243),
+                    ))
                     .push(secondary("HOST VOLUME", 18))
                     .push(
                         Container::new(
