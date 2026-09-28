@@ -23,6 +23,26 @@ cargo run --release -p iced-fbdev-experiment -- --preview playing /tmp/artwork.p
 
 Modes are `empty`, `playing`, `offline`, and `settings`. The optional cover must be a PNG. Body text uses the Fira Sans font built into Iced; bundled fonts are Noto Sans Bold for titles and an icon-font subset (`TF790 Icons`) for the transport and status glyphs. See `iced-app/assets/OFL-LICENSE.txt` for the bundled license text.
 
+## Screenshots from the panel
+
+Both images are read back from the live TF790, not rendered previews. The first shows playback over the USB link; the second shows the settings popover over Wi-Fi, where the accent colour follows the artwork.
+
+![Panel playing a track over the USB link](tf790-panel-shot.png)
+
+![Panel with the settings popover open over the Wi-Fi link](tf790-panel-shot-2.png)
+
+To capture one, dump the first panel buffer on the device and reassemble it on the host. The display engine scans the buffer transposed and vertically flipped, so the raw 1600×600×4 dump is read as a 600×1600 image:
+
+```sh
+# on the device: exactly one 1600x600x4 frame from the first of two mapped buffers
+/bin/busybox dd if=/dev/fb0 of=/tmp/fb.raw bs=3840 count=1000
+
+# on the host
+magick -size 600x1600 -depth 8 BGRA:/tmp/fb.raw -transpose -flip panel.png
+```
+
+The stock busybox has no `httpd`, `nc`, or `base64`, so the file is read back over the device's TCP shell server on port 2323. A capture shows whatever the panel is displaying at that moment.
+
 ## Connection and controls
 
 Set these in the app process environment:

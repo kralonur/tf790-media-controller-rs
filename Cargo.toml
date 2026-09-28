@@ -3,22 +3,22 @@ resolver = "3"
 members = ["media-model", "media-protocol", "media-client", "iced-app"]
 
 [workspace.dependencies]
-bytemuck = "1.25"
+bytemuck = "1.25.2"
 evdev = "0.13.2"
 iced_renderer = "0.14.0"
 iced_runtime = "0.14.0"
 iced_widget = "0.14.2"
-image = "0.25"
-libc = "0.2"
+image = "0.25.10"
+libc = "0.2.189"
 libloading = "0.9.0"
-png = "0.18"
-quinn = "0.11"
-ring = "0.17"
-rustls = "0.23"
-serde = "1"
-serde_json = "1"
-tiny-skia = "0.11"
-tokio = "1"
+png = "0.18.1"
+quinn = "0.11.12"
+ring = "0.17.14"
+rustls = "0.23.45"
+serde = "1.0.229"
+serde_json = "1.0.151"
+tiny-skia = "0.11.4"
+tokio = "1.53.1"
 
 # Keep the ARM release binary optimized and compact.
 [profile.release]
