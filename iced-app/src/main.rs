@@ -520,19 +520,8 @@ async fn render_connection(
                             damage.merge(app.clear_artwork());
                         }
                         if let Some(frame) = pending_artwork
-                            .as_ref()
-                            .filter(|frame| Some(&frame.key) == key.as_ref())
+                            .take_if(|frame| Some(&frame.key) == key.as_ref())
                         {
-                            let frame = frame.clone();
-                            pending_artwork = None;
-                            damage.merge(app.apply_artwork(&frame.key, Some(&frame.bytes)));
-                        }
-                        if let Some(frame) = pending_artwork
-                            .as_ref()
-                            .filter(|frame| Some(&frame.key) == key.as_ref())
-                        {
-                            let frame = frame.clone();
-                            pending_artwork = None;
                             damage.merge(app.apply_artwork(&frame.key, Some(&frame.bytes)));
                         }
                         if damage.contains_seek() {

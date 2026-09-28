@@ -2143,6 +2143,9 @@ pub fn draw(
     cursor: mouse::Cursor,
     damage: DamageSet,
 ) -> user_interface::Cache {
+    if damage.is_empty() {
+        return cache;
+    }
     let geometry = app.geometry();
     let logical = geometry.logical_size();
     let mut ui = UserInterface::build(app.view(), logical, cache, renderer);
