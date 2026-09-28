@@ -1610,10 +1610,7 @@ impl App {
                     .filter(|p| p.can_next)
                     .map(|_| Message::Next),
             ));
-        let mut details_column = Column::new()
-            .spacing(4)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let mut details_column = Column::new().spacing(4).width(Length::Fill);
         if let Some(badge) = status_badge {
             details_column = details_column
                 .push(badge)
@@ -1627,11 +1624,16 @@ impl App {
             details_column = details_column.push(secondary(album_name, 23));
         }
 
-        details_column = details_column
+        // Tag only the metadata, not the controls and progress below it. Their damage
+        // is tracked separately, so metadata updates need not repaint the whole column.
+        let details_column = Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(Container::new(details_column).id("tf790.details"))
             .push(Container::new("").height(Length::Fill))
             .push(
-                Container::new(controls)
-                    .id("tf790.controls")
+                Container::new(Container::new(controls).id("tf790.controls"))
                     .center_x(Length::Fill)
                     .width(Length::Fill),
             )
@@ -1639,7 +1641,6 @@ impl App {
             .push(progress)
             .push(Container::new("").height(Length::Fixed(self.screen.scale_y(10.0))));
         let details = Container::new(details_column)
-            .id("tf790.details")
             .width(Length::Fill)
             .height(Length::Fixed(cover_h));
         let main = Row::new()
