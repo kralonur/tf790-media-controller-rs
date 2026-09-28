@@ -18,7 +18,7 @@ The preview modes render the design canvas at 1600×600 and do not access hardwa
 ```sh
 cargo run --release -p iced-fbdev-experiment -- --preview playing /tmp/playing.ppm
 cargo run --release -p iced-fbdev-experiment -- --preview settings /tmp/settings.ppm
-cargo run --release -p iced-fbdev-experiment -- --preview playing /tmp/artwork.ppm cover.png
+cargo run --release -p iced-fbdev-experiment -- --preview playing /tmp/artwork.ppm /path/to/cover.png
 ```
 
 Modes are `empty`, `playing`, `offline`, and `settings`. The optional cover must be a PNG. Body text uses the Fira Sans font built into Iced; bundled fonts are Noto Sans Bold for titles and an icon-font subset (`TF790 Icons`) for the transport and status glyphs. See `iced-app/assets/OFL-LICENSE.txt` for the bundled license text.
