@@ -303,7 +303,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             app.apply_state(snapshot);
             if let Some(cover) = cover {
-                app.apply_artwork("preview", Some(&std::fs::read(cover)?));
+                let bytes = std::fs::read(&cover).map_err(|error| {
+                    IoError::other(format!(
+                        "cannot read cover artwork {}: {error}",
+                        PathBuf::from(&cover).display()
+                    ))
+                })?;
+                app.apply_artwork("preview", Some(&bytes));
             }
             match mode.as_str() {
                 "offline" => {
