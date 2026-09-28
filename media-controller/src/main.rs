@@ -13,20 +13,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iced_fbdev_experiment::app::{
-    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen,
-    TransportMode, draw, input_damage, message_damage,
-};
 use iced_renderer::Renderer;
 use iced_runtime::{
     core::{Font, Pixels, Point, event, mouse},
     user_interface,
 };
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
+use media_controller::app::{
+    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen,
+    TransportMode, draw, input_damage, message_damage,
+};
 use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: iced-fbdev-experiment --preview <empty|playing|offline|settings> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
@@ -268,11 +268,12 @@ impl RenderTarget {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    iced_fbdev_experiment::app::load_fonts()?;
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
         return Err(USAGE.into());
     };
+
+    media_controller::app::load_fonts()?;
 
     match command.to_str() {
         Some("--preview") => {
@@ -689,7 +690,7 @@ async fn render_connection(
                         && playing
                         && now.duration_since(last_position_draw) >= position_interval
                     {
-                        damage.merge(iced_fbdev_experiment::app::seek_damage());
+                        damage.merge(media_controller::app::seek_damage());
                         last_position_draw = now;
                     }
                     if !damage.is_empty() {

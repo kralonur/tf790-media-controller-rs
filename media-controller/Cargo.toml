@@ -1,7 +1,11 @@
 [package]
-name = "iced-fbdev-experiment"
+name = "media-controller"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "tf790-media-controller"
+path = "src/main.rs"
 
 [dependencies]
 bytemuck = { workspace = true }

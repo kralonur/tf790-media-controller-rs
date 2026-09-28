@@ -99,11 +99,51 @@
               export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=${armCc}/bin/tf790-arm-cc
               export RUSTFLAGS='-C link-self-contained=no -C target-feature=-crt-static -C link-arg=-dynamic'
 
-              exec cargo build --locked --workspace --release
+              exec cargo build --locked --release -p media-controller
+            '';
+          };
+          # The card and image helpers stay as plain shell scripts in dev/ so they can be read
+          # and run without Nix; these wrappers only make sure the tools are present.
+          devScript =
+            name: script: runtimeInputs:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.util-linux ] ++ runtimeInputs;
+              text = ''
+                target="''${PWD}/dev/${script}"
+                if [ ! -x "$target" ]; then
+                  echo "${name}: run this from the repository root — looked for $target" >&2
+                  exit 1
+                fi
+                exec "$target" "$@"
+              '';
+            };
+
+          sdCard = devScript "sd-card" "sd-card.sh" [
+            pkgs.mtools
+            pkgs.curl
+            pkgs.gnutar
+            pkgs.openssl
+          ];
+          rootfsImage = devScript "rootfs-image" "mkrootfs-image.sh" [ pkgs.squashfs-tools ];
+
+          # The host is its own program: it serves players on this machine and knows nothing about
+          # the screen on the other end.
+          mediaHost = pkgs.writeShellApplication {
+            name = "media-host";
+            runtimeInputs = [ toolchain pkgs.stdenv.cc pkgs.pkg-config ];
+            text = ''
+              if [ ! -f "$PWD/Cargo.toml" ]; then
+                echo "media-host: run this from the repository root" >&2
+                exit 1
+              fi
+              exec cargo run --release -p media-host
             '';
           };
         in
         {
+          inherit sdCard rootfsImage mediaHost;
+
           app = {
             type = "app";
             program = "${buildArm}/bin/build-arm";
@@ -118,6 +158,10 @@
               pkgs.gnumake
               pkgs.perl
               pkgs.pkg-config
+              pkgs.mtools
+              pkgs.squashfs-tools
+              pkgs.python3
+              pkgs.curl
             ] ++ networkTools;
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               echo "TF790 USB namespace tools (require sudo):"
@@ -125,6 +169,11 @@
               echo "  sudo --preserve-env=PATH ./dev/net-status.sh"
               echo "  sudo --preserve-env=PATH ./dev/net-exec.sh COMMAND [ARGS...]"
               echo "  sudo --preserve-env=PATH ./dev/net-down.sh"
+              echo
+              echo "Card and image helpers:"
+              echo "  nix run .#sd-card -- --help       build the SD-card payload"
+              echo "  nix run .#rootfs-image -- --help  build a flashable mtd2 image"
+              echo "  nix run .#media-host              run the media host (this machine)"
             '';
           };
         }
@@ -134,6 +183,21 @@
       apps = forAllSystems (system: {
         default = outputsForSystem.${system}.app;
         build-arm = outputsForSystem.${system}.app;
+        sd-card = {
+          type = "app";
+          program = "${outputsForSystem.${system}.sdCard}/bin/sd-card";
+          meta.description = "Build the SD-card payload that runs this client on a stock TF790";
+        };
+        rootfs-image = {
+          type = "app";
+          program = "${outputsForSystem.${system}.rootfsImage}/bin/rootfs-image";
+          meta.description = "Build a flashable mtd2 rootfs image from your unit's stock rootfs";
+        };
+        media-host = {
+          type = "app";
+          program = "${outputsForSystem.${system}.mediaHost}/bin/media-host";
+          meta.description = "Run the media host: clients control the players on this machine";
+        };
       });
 
       devShells = forAllSystems (system: {

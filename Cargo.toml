@@ -1,8 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["media-model", "media-protocol", "media-client", "iced-app"]
+members = [
+    "media-client",
+    "media-controller",
+    "media-host",
+    "media-model",
+    "media-protocol",
+]
 
 [workspace.dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
 bytemuck = "1.25.2"
 evdev = "0.13.2"
 iced_renderer = "0.14.0"
@@ -11,14 +19,21 @@ iced_widget = "0.14.2"
 image = "0.25.10"
 libc = "0.2.189"
 libloading = "0.9.0"
+percent-encoding = "2.3.2"
 png = "0.18.1"
 quinn = "0.11.12"
+rcgen = "0.14.10"
 ring = "0.17.14"
 rustls = "0.23.45"
+rustls-pemfile = "2.2.0"
 serde = "1.0.229"
 serde_json = "1.0.151"
 tiny-skia = "0.11.4"
 tokio = "1.53.1"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+ureq = "3.4.2"
+zbus = "5.19.0"
 
 # Keep the ARM release binary optimized and compact.
 [profile.release]

@@ -5,13 +5,13 @@ use std::{
     ptr::NonNull,
 };
 
-use iced_fbdev_experiment::app::{
-    self, App, DamageSet, FrameBuffer, MIN_BRIGHTNESS_PERCENT, PanelGeometry,
-};
 use iced_renderer::Renderer;
 use iced_runtime::{
     core::{Font, Pixels, mouse},
     user_interface,
+};
+use media_controller::app::{
+    self, App, DamageSet, FrameBuffer, MIN_BRIGHTNESS_PERCENT, PanelGeometry,
 };
 
 use crate::layer::DisplayLayer;

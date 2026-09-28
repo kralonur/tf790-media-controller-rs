@@ -15,7 +15,7 @@ use iced_runtime::{
 };
 use iced_widget::Theme;
 
-use iced_fbdev_experiment::app::App;
+use media_controller::app::App;
 
 // Match the TF790 panel's native aspect ratio in local UI previews.
 pub(super) const SCREEN_WIDTH: u32 = 1600;
