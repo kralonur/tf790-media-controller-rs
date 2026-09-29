@@ -1,5 +1,8 @@
 # Building, previews, screenshots, and the dev sandbox
 
+How the device was opened up in the first place — root from the firmware's own SD-card hooks, the
+USB link, the shell, and the display takeover: [reverse engineering](reverse-engineering.md).
+
 ## Building
 
 **Nix is not mandatory** — the build is ordinary Cargo with a cross target, and the helpers are
