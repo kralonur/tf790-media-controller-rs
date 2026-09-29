@@ -15,7 +15,6 @@ LOADER_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tf790/ld-musl-armhf.so.1"
 
 # mtd2: 0x00324000-0x00f44000, and the device's writer expects a full-size image.
 CAPACITY=12713984
-CAPACITY_KB=12416
 
 STOCK=""
 OUT=""
@@ -103,24 +102,97 @@ echo "== installing the client"
 mkdir -p "$ROOT/usr/lib/tf790" "$ROOT/etc"
 cp "$CLIENT" "$ROOT/usr/bin/tf790-media-client"
 cp "$LOADER" "$ROOT/usr/lib/tf790/ld-musl-armhf.so.1"
+# Both are executed: the loader runs the client, so it is not a library here. A squashfs keeps the
+# mode it is given, unlike the FAT card where the mount supplies one.
+chmod 755 "$ROOT/usr/bin/tf790-media-client" "$ROOT/usr/lib/tf790/ld-musl-armhf.so.1"
 if [ -n "$ENV_FILE" ]; then
     cp "$ENV_FILE" "$ROOT/etc/tf790.env"
     chmod 600 "$ROOT/etc/tf790.env"
 fi
 
 # sdvcam is the vendor's own hook point for "your app is the UI", so it is where the client goes.
-# It owns the display layer itself, so no vendor layer-init is run.
+# It owns the display layer itself, so no vendor layer-init is run. The vendor UI is kept aside as
+# sdvcam.vendor, which the launcher falls back to — unless --drop-vendor-ui removed it.
+if [ -f "$ROOT/usr/bin/sdvcam" ]; then
+    mv "$ROOT/usr/bin/sdvcam" "$ROOT/usr/bin/sdvcam.vendor"
+fi
 cat > "$ROOT/usr/bin/sdvcam" <<'EOF'
 #!/bin/sh
-# Replaced by mkrootfs-image.sh: starts the media client instead of the vendor UI.
+# Written by mkrootfs-image.sh: brings up the USB link and starts the media client instead of the
+# vendor UI. There is no card and no shell here, so everything below goes to /tmp/client.log —
+# tmpfs, because the root filesystem is a read-only squashfs.
+exec >>/tmp/client.log 2>&1
+echo "=== sdvcam $(cat /proc/uptime) ==="
 export LD_LIBRARY_PATH=/usr/lib/eyesee-mpp:/usr/lib:/lib
+# A unit with no settings still boots and shows DISCONNECTED; these placeholders cannot connect.
+export TF790_HOST=quic://127.0.0.1:8765
+export TF790_TOKEN=unpaired
+export TF790_QUIC_CERT_SHA256=0000000000000000000000000000000000000000000000000000000000000000
 # Sourcing does NOT export; the client reads its settings from the environment.
 if [ -r /etc/tf790.env ]; then
     set -a
     . /etc/tf790.env
     set +a
 fi
-exec /usr/lib/tf790/ld-musl-armhf.so.1 /usr/bin/tf790-media-client --watch-fbdev
+
+# The vendor firmware creates an empty USB gadget and leaves it to the UI to finish, so without
+# this the panel has no network at all and can never reach the host. This is the same block the
+# card's debug1 embeds: keep the two in step.
+echo usb_device > /sys/devices/platform/soc/usbc0/otg_role 2>/dev/null
+mount -t configfs none /sys/kernel/config 2>/dev/null
+G=/sys/kernel/config/usb_gadget/g1
+mkdir "$G" 2>/dev/null
+mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
+echo 0x1d6b > "$G/idVendor"      # Linux Foundation
+echo 0x0104 > "$G/idProduct"     # Multifunction Composite Gadget
+echo tf790  > "$G/strings/0x409/serialnumber"
+echo tf790  > "$G/strings/0x409/manufacturer"
+echo "tf790 ncm" > "$G/strings/0x409/product"
+echo tf790  > "$G/configs/c.1/strings/0x409/configuration"
+echo 0xc0   > "$G/configs/c.1/bmAttributes"
+echo 250    > "$G/configs/c.1/MaxPower"
+[ -d "$G/functions/ncm.usb0" ] || mkdir "$G/functions/ncm.usb0"
+[ -e "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
+if [ -z "$(cat "$G/UDC" 2>/dev/null)" ]; then
+    # No `head` on this busybox, so take the first UDC with a loop.
+    for d in /sys/class/udc/*; do
+        [ -e "$d" ] || continue
+        echo "${d##*/}" > "$G/UDC"
+        break
+    done
+fi
+# The interface is named after whichever function the kernel bound.
+for n in usb0 ncm0 usb1 rndis0; do
+    [ -d "/sys/class/net/$n" ] || continue
+    ifconfig "$n" 192.168.77.1 netmask 255.255.255.0 up
+    echo "link up: $n $(ifconfig "$n" 2>/dev/null | grep 'inet addr')"
+    break
+done
+
+# The display comes up as part of the boot, so the first attempt can arrive before the framebuffer
+# or the touch device exists.
+attempt=0
+while [ "$attempt" -lt 5 ]; do
+    attempt=$((attempt + 1))
+    /usr/lib/tf790/ld-musl-armhf.so.1 /usr/bin/tf790-media-client --watch-fbdev
+    status=$?
+    echo "attempt $attempt: client exited with status $status"
+    [ "$status" -eq 0 ] && break
+    sleep 3
+done
+
+# Nothing here can be pulled out like a card, so never give up on the panel: hand it to the vendor
+# UI if this image kept one, and otherwise keep trying.
+if [ -x /usr/bin/sdvcam.vendor ]; then
+    echo "handing the panel back to the vendor UI"
+    exec /usr/bin/sdvcam.vendor >/dev/null 2>&1
+fi
+echo "no vendor UI in this image; retrying every 30 seconds"
+while :; do
+    sleep 30
+    /usr/lib/tf790/ld-musl-armhf.so.1 /usr/bin/tf790-media-client --watch-fbdev
+    echo "client exited with status $?"
+done
 EOF
 chmod 755 "$ROOT/usr/bin/sdvcam"
 
@@ -149,5 +221,5 @@ echo "size:     $(wc -c < "$OUT") bytes (squashfs $size of $CAPACITY)"
 echo "sha256:   $(sha256sum "$OUT" | cut -d' ' -f1)"
 echo
 echo "Write it with:  nix run .#sd-card -- --device /dev/sdX --firmware $OUT"
-echo "The card flashes mtd2 with the vendor's own writer on boot, then reboots. Keep a copy of"
-echo "your stock image:  dd if=/dev/mtdblock2 of=stock.bin bs=1024  ($CAPACITY_KB KB)"
+echo "The card verifies mtd2 by reading it back before restarting. Keep your original"
+echo "stock image off the device; a later dump may already contain your modified firmware."

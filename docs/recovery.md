@@ -8,9 +8,10 @@ first flash write, not after.
 
 ### The easy way: let the card do it
 
-**The card built by `nix run .#sd-card` does this for you**, on its first boot, before anything in
-this project has touched the unit: it writes `stock-rootfs.bin` and `keep/` onto the card itself.
-Copy both to your PC afterwards.
+**The card built by `nix run .#sd-card` does this for you** on its first boot, before that card
+writes any firmware: it writes `stock-rootfs.bin` and `keep/` onto the card itself. The filename
+does not guarantee stock contents — on a previously flashed unit it copies the current image.
+Copy both to your PC afterwards. Keep the original backup off the card before rebuilding it.
 
 Nothing has to be opened, and nothing is written to the unit. This covers everything this project
 changes — the rootfs and the licensed projection libraries.
@@ -124,7 +125,7 @@ CH341A (or Allwinner FEL mode, unverified on V533).
    state, `usb0` and the AP are all runtime-only. This clears almost everything.
 2. **Boot with the card in** and a `debug1` that starts a shell — you are root again in seconds,
    with the stock firmware still intact underneath.
-3. **Re-flash `mtd2`** from the shell, or from the card with the vendor's `lt_image.sh`, using
+3. **Re-flash `mtd2`** from the shell, or from a card built with `--firmware`, using
    the image you backed up.
 4. **Programmer.** `flashrom -p ch341a_spi -w <dump>.bin` — the unbrick path. The chip is an
    XT25F128B, 3.3 V, so no level shifter is needed. If you only need the rootfs back, write the

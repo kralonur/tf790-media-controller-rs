@@ -1,1 +1,5 @@
 /target
+
+# Build outputs and firmware dumps: large, and derived from your own unit.
+*.img
+stock-rootfs.bin

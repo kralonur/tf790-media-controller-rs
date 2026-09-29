@@ -118,16 +118,28 @@ care how it is started, only that `/etc/tf790.env` is in its environment.
 
 ### Flash it
 
-The card does the flashing, using the vendor's own writer — it erases, writes with `dd`, then
-reads back and md5-compares with three retries:
+The card does the flashing: it writes the image to `/dev/mtdblock2` with `dd`, then reads the
+partition back and compares md5, up to three times. The vendor's own `lt_image.sh` is not used —
+its write path depends on an environment that has to be built first, and fails silently without it:
 
 ```sh
-nix run .#sd-card -- --device /dev/sdX --firmware new-rootfs.mtd2.img \
-    --token '<token>' --cert <fingerprint>
+nix run .#sd-card -- --device /dev/sdX --firmware new-rootfs.mtd2.img
 ```
 
-Boot with that card in: `debug1` writes `mtd2`, refuses to reboot if the write fails, and reboots
-when it is done. Then remove the card.
+Boot with that card in, on stable external power. `debug1` backs up the **current** rootfs,
+brings up USB, writes `mtd2`, then reads it back and compares md5. **The screen may appear stuck
+on the boot logo while the firmware is being written; this is normal.** Leave the power and card
+in place and wait for the unit to restart itself. `debug1` records `WRITING`, `FAILED`, or
+`VERIFIED` in `flash.txt` on the card. On success it removes `newroot.img` and restarts; on
+failure it does not restart and leaves the image on the card. **Remove it before another boot**
+if you do not want another attempt. USB appearing or disappearing is not proof of success.
+
+Once the new UI appears after that automatic restart, power the unit off, remove the card, and
+start it again yourself. With the card out, the UI must come from the flashed firmware rather
+than the card's `sdvcam` launcher. You can also read `flash.txt` and `debug1.log` on your PC:
+`VERIFIED` means the bytes read back from `mtd2` matched the image, but does **not** prove the
+flashed client starts. Keep the original stock backup on the PC; a backup taken from a previously
+flashed unit is not stock firmware.
 
 This is an **in-place write of the only rootfs**, with no A/B rollback — read
 [recovery](recovery.md) before you run it. Keep the unit on external power, and keep
@@ -135,12 +147,13 @@ This is an **in-place write of the only rootfs**, with no A/B rollback — read
 
 ### Verify
 
-```sh
-# the client is running, started by the boot scripts, not by hand
-for p in /proc/[0-9]*; do cat $p/cmdline 2>/dev/null | tr '\0' ' '; echo; done | grep media-client
-```
+With the card removed, boot the unit. The panel must show the client and the host must log
+`client authenticated` for **this boot**. A working screen with the card inserted only proves
+the card launcher works, not the permanent install.
 
-The panel is the real test: it should show this client, not the vendor UI.
+If the screen remains on the boot logo, do not flash again blindly. The flashed launcher's log
+is in volatile `/tmp/client.log` and needs a separate diagnostic route if the cardless boot
+fails.
 
 ## Without Nix
 

@@ -71,8 +71,8 @@ usage: sd-card.sh (--image FILE | --device /dev/sdX) [options]
   --wifi-host URL     media host over the LAN      (default: none)
   --transport usb|wifi  which endpoint to start with (default usb)
 
-On the first boot the card also backs up the stock firmware and the licensed projection
-libraries onto itself, so the unit can always be put back.
+On the first boot the card backs up the currently installed firmware and the licensed
+projection libraries. On a previously flashed unit, that is NOT the stock firmware.
 
 The card always gets debug1 (the USB link), sdvcam (the launcher), client, loader and
 client.env — short names, because FAT 8.3 is what the vendor's own hooks use. Without
@@ -114,6 +114,9 @@ if [ -z "$LOADER" ]; then
         mkdir -p "$CACHE_DIR"
         curl -sSL "$LOADER_URL" | tar -xzO "$LOADER_PATH_IN_TARBALL" > "$LOADER.part"
         [ -s "$LOADER.part" ] || die "the loader was not found in $LOADER_URL"
+        # The client is *executed* through this loader, so it needs the executable bit: on a card
+        # the FAT mount supplies it, but an image keeps whatever mode the file has here.
+        chmod 755 "$LOADER.part"
         mv "$LOADER.part" "$LOADER"
     fi
 fi
@@ -160,7 +163,7 @@ if [ -n "$DEVICE" ]; then
         [ -n "$sectors" ] || die "cannot read the size of $DEVICE"
         SIZE_MB=$((sectors / 2048))
     fi
-    [ "$SIZE_MB" -ge 64 ] || die "$DEVICE is only ${SIZE_MB} MB; the payload needs 64 MB or more"
+    [ "$SIZE_MB" -ge 64 ] || die "$DEVICE reports ${SIZE_MB} MB and the payload needs 64 MB or more — is the card in the reader?"
 fi
 
 for tool in mformat mcopy mdir curl tar dd; do
@@ -228,8 +231,8 @@ mformat -i "$TARGET" -F -v TF790 -T $((SIZE_MB * 2048))
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tf790-card.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-# The link: device mode, complete the vendor's empty gadget, address usb0. Never blocks, so the
-# rest of the boot continues. With --firmware it first writes the rootfs and reboots.
+# Back up the current rootfs first, bring up the USB link, then (only with --firmware) write
+# and verify the new rootfs. The link alone does not prove the client or flash succeeded.
 {
     echo '#!/bin/sh'
     echo '# Runs as root at boot from the SD card. Logs to /mnt/extsd/debug1.log.'
@@ -237,31 +240,21 @@ trap 'rm -rf "$WORK"' EXIT
     # shellcheck disable=SC2016  # $(cat …) is for the generated script, not for this one
     echo 'echo "=== debug1 $(cat /proc/uptime) ==="'
     echo
-    if [ -n "$FIRMWARE" ]; then
-        cat <<EOF
-IMG=/mnt/extsd/newroot.img
-if [ -f "\$IMG" ]; then
-    echo "writing \$IMG to mtd2"
-    # The vendor's own writer erases, writes, then reads back and compares with retries.
-    if [ -x /usr/bin/lt_image.sh ]; then
-        /usr/bin/lt_image.sh rootfs "\$IMG" $ROOTFS_CAPACITY_KB || { echo "FLASH FAILED - not rebooting"; exit 1; }
-    else
-        dd if="\$IMG" of=/dev/mtdblock2 bs=1024 || { echo "FLASH FAILED - not rebooting"; exit 1; }
-        sync
-    fi
-    echo "flash done, rebooting"
-    reboot
-    exit 0
-fi
-
-EOF
-    fi
-    # Back up the things that are hard or impossible to get back, onto the card, on the first
-    # boot — before anything in this project has changed the unit.
+    # Back up the current rootfs before this card can change it. On a previously flashed unit
+    # the dump is NOT stock; retain the original stock backup separately.
     cat <<'EOF'
 if [ ! -f /mnt/extsd/stock-rootfs.bin ]; then
-    echo "backing up the stock rootfs (12.4 MB)"
-    dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.bin bs=1024
+    echo "backing up the current rootfs (12.4 MB)"
+    if ! dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.bin bs=1024 count=12416; then
+        echo "backup failed; refusing to flash"
+        rm -f /mnt/extsd/stock-rootfs.bin
+        exit 1
+    fi
+    sync
+fi
+if [ "$(wc -c < /mnt/extsd/stock-rootfs.bin)" != 12713984 ]; then
+    echo "backup has the wrong size; refusing to flash"
+    exit 1
 fi
 
 # The licensed projection libraries are not in any firmware download, and losing them is silent:
@@ -321,6 +314,51 @@ for n in usb0 ncm0 usb1 rndis0; do
 done
 echo "gadget: role=$(cat /sys/devices/platform/soc/usbc0/otg_role 2>/dev/null) udc=$(cat "$G/UDC" 2>/dev/null) nets=$(ls /sys/class/net)"
 EOF
+
+if [ -n "$FIRMWARE" ]; then
+    cat <<EOF
+# The card records an explicit outcome. USB enumeration is NOT a flash-complete signal.
+IMG=/mnt/extsd/newroot.img
+STATUS=/mnt/extsd/flash.txt
+if [ -f "\$IMG" ]; then
+    flash_failed() {
+        echo "FLASH FAILED - \$1; not rebooting"
+        echo "FAILED: \$1" > "\$STATUS"
+        sync
+        exit 1
+    }
+    [ "\$(wc -c < "\$IMG")" = $ROOTFS_CAPACITY ] || flash_failed "wrong image size"
+    checksum=\$(md5sum "\$IMG") || flash_failed "cannot read image"
+    set -- \$checksum
+    expected=\$1
+    echo "WRITING: md5 \$expected" > "\$STATUS" || { echo "cannot write flash status; refusing to flash"; exit 1; }
+    sync
+    echo "writing \$IMG to mtd2"
+    # Read back each attempt; never treat a failed write, read or checksum as a match.
+    retry=3
+    while [ \$retry -gt 0 ]; do
+        retry=\$((retry - 1))
+        dd if="\$IMG" of=/dev/mtdblock2 bs=1024 count=$ROOTFS_CAPACITY_KB || flash_failed "write error"
+        sync
+        dd if=/dev/mtdblock2 of=/tmp/mtd2.check bs=1024 count=$ROOTFS_CAPACITY_KB 2>/dev/null || flash_failed "read-back error"
+        checksum=\$(md5sum /tmp/mtd2.check) || flash_failed "read-back checksum error"
+        rm -f /tmp/mtd2.check
+        set -- \$checksum
+        [ "\$1" = "\$expected" ] && break
+        echo "mtd2 does not match \$IMG after the write, retrying (\$retry left)"
+    done
+    [ "\$1" = "\$expected" ] || flash_failed "mtd2 does not match \$IMG"
+    echo "flash verified: mtd2 matches \$IMG"
+    # A card left in must not flash again on the next boot. Confirm removal before success.
+    rm -f "\$IMG" && [ ! -e "\$IMG" ] || flash_failed "could not remove image from card"
+    echo "VERIFIED: md5 \$expected; image removed" > "\$STATUS" || { echo "cannot record success; not rebooting"; exit 1; }
+    sync
+    reboot
+    exit 0
+fi
+
+EOF
+fi
 } > "$WORK/debug1"
 
 # The launcher: S01app runs this instead of the vendor UI.
