@@ -77,3 +77,8 @@ display was taken over from userspace.
 Both halves are here: `media-host` runs on your PC and serves whatever is playing, and the panel
 application connects to it. [`nix run .#media-host`](docs/start-here.md#1-run-the-media-host) starts
 the PC side.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The bundled fonts are under the SIL Open Font License;
+`media-controller/assets/OFL-LICENSE.txt` carries the text.
