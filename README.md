@@ -7,11 +7,16 @@ transport, volume, and a settings panel for brightness and which link to use.
 It runs on the **stock vendor firmware**. Nothing needs reflashing: the panel boots it from a
 microSD card, and pulling the card gives you the dashcam back.
 
-![Panel playing a track over the USB link](tf790-panel-shot.png)
+![Panel playing a track over the USB link](pictures/tf790-panel-shot.png)
 
-![Panel with the settings popover open over the Wi-Fi link](tf790-panel-shot-2.png)
+![Panel with the settings popover open over the Wi-Fi link](pictures/tf790-panel-shot-2.png)
 
 *Both captured from the panel's own framebuffer on a real unit.*
+
+![The unit itself, running the client over Wi-Fi with the settings popover open](pictures/tf790-real-life-shot.webp)
+
+*And the unit itself — the same screen photographed, over the Wi-Fi link, with the settings popover
+open.*
 
 ## What it does
 
@@ -52,6 +57,12 @@ unless you later choose to make it permanent.
 
 **[→ docs/recovery.md](docs/recovery.md)** — restoring the vendor firmware, what to back up, what
 hangs or bricks the unit, and the way back to a working device.
+
+## How it was opened up
+
+**[→ docs/reverse-engineering.md](docs/reverse-engineering.md)** — the firmware's own SD-card hooks
+that hand out root, the USB-NCM link and shell on a device with no networking tools, and how the
+display was taken over from userspace.
 
 ## Repository layout
 
