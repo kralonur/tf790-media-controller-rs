@@ -44,7 +44,12 @@ impl TouchReader {
         let path = std::env::var_os("TF790_INPUT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_INPUT_PATH));
-        let device = Device::open(path)?;
+        let device = Device::open(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("open touch input {}: {error}", path.display()),
+            )
+        })?;
         let (x_range, raw_x) = axis_range(&device, AbsoluteAxisCode::ABS_X, "X")?;
         let (y_range, raw_y) = axis_range(&device, AbsoluteAxisCode::ABS_Y, "Y")?;
         device.set_nonblocking(false)?;

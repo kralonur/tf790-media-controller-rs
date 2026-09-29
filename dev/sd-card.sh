@@ -26,12 +26,17 @@ ROOTFS_CAPACITY=12713984
 ROOTFS_CAPACITY_KB=12416
 
 SIZE_MB=128
+SIZE_GIVEN=0
 IMAGE=""
 DEVICE=""
 CLIENT="$DEFAULT_CLIENT"
 LOADER=""
 FIRMWARE=""
 HOST_CONFIG=""
+DEFAULT_HOST_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/tf790"
+HOST_CONFIG_GIVEN=0
+FORCE_DEVICE=0
+UNPAIRED=0
 TOKEN=""
 CERT=""
 USB_HOST="quic://192.168.77.2:8765"
@@ -45,15 +50,21 @@ usage() {
 usage: sd-card.sh (--image FILE | --device /dev/sdX) [options]
 
   --image FILE        build a card image at FILE (no root needed)
-  --device DEV        build the image, then write it to DEV (needs root; it is erased)
-  --size MB           card size when building an image (default 128; the card also keeps a
-                      12.4 MB backup of your firmware)
+  --device DEV        format DEV in place (needs root; it is erased)
+  --size MB           filesystem size for --image (default 128; a card is formatted to its full
+                      size). The card also keeps a 12.4 MB backup of your firmware
   --client PATH       ARM client binary (default: the release build)
   --loader PATH       musl loader to ship (default: cached, else downloaded from Alpine)
   --firmware FILE     full-size mtd2 rootfs image: the device writes it on boot, then reboots
   --host-config DIR   where the media host keeps its token and certificate
                       (default: ~/.config/tf790). Its token and certificate fingerprint are put
                       on the card, so the panel can authenticate to it.
+  --force-device      allow a device that is not removable (a loop device, a disk image on a USB
+                      enclosure). Formatting the wrong disk cannot be undone, so this is refused
+                      by default.
+  --unpaired          build a card with no credentials, for a panel that should show DISCONNECTED
+                      (without this, a missing token stops the build: a card that cannot connect
+                      looks exactly like a working one)
   --token TOKEN       media host token            (default: none, the UI starts unpaired)
   --cert SHA256       host certificate fingerprint (64 hex characters)
   --usb-host URL      media host over the USB link (default quic://192.168.77.2:8765)
@@ -69,15 +80,19 @@ client.env — short names, because FAT 8.3 is what the vendor's own hooks use. 
 EOF
 }
 
+ORIGINAL_ARGS=("$@")
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --image)     IMAGE=${2:?}; shift 2 ;;
         --device)    DEVICE=${2:?}; shift 2 ;;
-        --size)      SIZE_MB=${2:?}; shift 2 ;;
+        --size)      SIZE_MB=${2:?}; SIZE_GIVEN=1; shift 2 ;;
         --client)    CLIENT=${2:?}; shift 2 ;;
         --loader)    LOADER=${2:?}; shift 2 ;;
         --firmware)  FIRMWARE=${2:?}; shift 2 ;;
-        --host-config) HOST_CONFIG=${2:?}; shift 2 ;;
+        --host-config) HOST_CONFIG=${2:?}; HOST_CONFIG_GIVEN=1; shift 2 ;;
+        --force-device) FORCE_DEVICE=1; shift ;;
+        --unpaired)  UNPAIRED=1; shift ;;
         --token)     TOKEN=${2:?}; shift 2 ;;
         --cert)      CERT=${2:?}; shift 2 ;;
         --usb-host)  USB_HOST=${2:?}; shift 2 ;;
@@ -91,17 +106,70 @@ done
 [ -n "$IMAGE" ] || [ -n "$DEVICE" ] || die "pass --image or --device (try --help)"
 [ -z "$IMAGE" ] || [ -z "$DEVICE" ] || die "pass either --image or --device, not both"
 
+# ------------------------------------------------------------------ the loader
+if [ -z "$LOADER" ]; then
+    LOADER="$LOADER_CACHE"
+    if [ ! -f "$LOADER" ]; then
+        echo "== fetching the Alpine musl loader ($ALPINE_VERSION)"
+        mkdir -p "$CACHE_DIR"
+        curl -sSL "$LOADER_URL" | tar -xzO "$LOADER_PATH_IN_TARBALL" > "$LOADER.part"
+        [ -s "$LOADER.part" ] || die "the loader was not found in $LOADER_URL"
+        mv "$LOADER.part" "$LOADER"
+    fi
+fi
+[ -f "$LOADER" ] || die "loader not found: $LOADER"
+
+# The media host keeps its credentials in the home directory of the user who started it, and sudo
+# resets HOME, so resolve that directory here — as that user — and pass it to the privileged run.
+# It is passed whether or not it exists, so the message about missing credentials names the
+# directory that user would actually have, not root's.
+if [ "$HOST_CONFIG_GIVEN" = 0 ]; then
+    HOST_CONFIG="$DEFAULT_HOST_CONFIG"
+fi
+
+# A card is formatted in place rather than through an image: the payload is about 22 MB, so a
+# card-sized image would only mean writing tens of gigabytes of zeros to a temporary file first.
+if [ -n "$DEVICE" ]; then
+    [ -b "$DEVICE" ] || die "$DEVICE is not a block device (check lsblk)"
+
+    # This erases a device, so check what it is before asking for the rights to do it. Partitions
+    # carry no removable flag of their own; the disk above them does.
+    node=$(basename "$(readlink -f "$DEVICE")")
+    disk=/sys/class/block/$node
+    [ -f "$disk/removable" ] || disk=$(dirname "$(readlink -f "$disk")")
+    if [ "$FORCE_DEVICE" = 0 ] && [ "$(cat "$disk/removable" 2>/dev/null)" != 1 ]; then
+        die "$DEVICE is not removable (${disk##*/}) — pass --force-device if that is deliberate"
+    fi
+    # Formatting a device that is in use corrupts whatever is on it, so refuse unless nothing on
+    # it is mounted. lsblk reports the device and its partitions; an unmounted device is blank.
+    command -v lsblk >/dev/null || die "lsblk is needed to check that $DEVICE is not in use"
+    mounts=$(lsblk -nro MOUNTPOINT "$DEVICE" | tr -d ' ' | tr '\n' ' ')
+    [ -z "${mounts// /}" ] || die "$DEVICE is in use, mounted at ${mounts% }: unmount it first"
+    if [ "$(id -u)" != 0 ]; then
+        command -v sudo >/dev/null || die "formatting $DEVICE needs root, and sudo is not installed"
+        echo "== $DEVICE needs root to format; re-running under sudo"
+        escalated=("${ORIGINAL_ARGS[@]}" --loader "$LOADER")
+        [ "$HOST_CONFIG_GIVEN" = 1 ] || escalated+=(--host-config "$HOST_CONFIG")
+        exec sudo --preserve-env=PATH,XDG_CACHE_HOME "${BASH_SOURCE[0]}" "${escalated[@]}"
+    fi
+    if [ "$SIZE_GIVEN" = 0 ]; then
+        # From sysfs, which needs no privileges: `blockdev` on a device node answers "permission
+        # denied" to a plain user, which reads like a zero-sized card.
+        name=$(basename "$(readlink -f "$DEVICE")")
+        sectors=$(cat "/sys/class/block/$name/size" 2>/dev/null) || sectors=""
+        [ -n "$sectors" ] || die "cannot read the size of $DEVICE"
+        SIZE_MB=$((sectors / 2048))
+    fi
+    [ "$SIZE_MB" -ge 64 ] || die "$DEVICE is only ${SIZE_MB} MB; the payload needs 64 MB or more"
+fi
+
 for tool in mformat mcopy mdir curl tar dd; do
     command -v "$tool" >/dev/null || die "missing tool: $tool (use nix develop, or nix run .#sd-card)"
 done
 
-# The media host is the thing that owns the token and the certificate, so read them from it unless
-# the caller is giving those values by hand. The fingerprint is derived here: which certificate a
-# client pins is the client's business, not the host's.
-if [ -z "$HOST_CONFIG" ]; then
-    candidate="${XDG_CONFIG_HOME:-$HOME/.config}/tf790"
-    [ -d "$candidate" ] && HOST_CONFIG="$candidate"
-fi
+# The media host owns the token and the certificate, so read them from it unless the caller is
+# giving those values by hand. The fingerprint is derived here: which certificate a client pins is
+# the client's business, not the host's.
 if [ -z "$TOKEN" ] && [ -n "$HOST_CONFIG" ] && [ -f "$HOST_CONFIG/token" ]; then
     TOKEN=$(tr -d '\n' < "$HOST_CONFIG/token")
 fi
@@ -109,7 +177,16 @@ if [ -z "$CERT" ] && [ -n "$HOST_CONFIG" ] && [ -f "$HOST_CONFIG/cert.pem" ]; th
     command -v openssl >/dev/null || die "openssl is needed to read the host's certificate"
     CERT=$(openssl x509 -in "$HOST_CONFIG/cert.pem" -outform DER | sha256sum | cut -d' ' -f1)
 fi
-[ -z "$TOKEN" ] || [ -n "$HOST_CONFIG" ] || true
+
+if [ -n "$TOKEN" ] && [ -n "$CERT" ]; then
+    echo "== credentials: token and certificate fingerprint from ${HOST_CONFIG:-the given values}"
+elif [ "$UNPAIRED" = 1 ]; then
+    echo "== building an unpaired card: the panel will show DISCONNECTED"
+else
+    # Not a warning: a card with no credentials produces a panel that looks installed and never
+    # connects, which is the hardest kind of failure to diagnose from the panel.
+    die "no media host credentials in ${HOST_CONFIG:-$DEFAULT_HOST_CONFIG} — start the host first (nix run .#media-host), or pass --unpaired for a card that shows DISCONNECTED"
+fi
 
 [ -f "$CLIENT" ] || die "client not found: $CLIENT (build it with nix run .#build-arm)"
 [ -x "$CLIENT" ] || die "client is not executable: $CLIENT"
@@ -125,34 +202,27 @@ if [ -n "$FIRMWARE" ]; then
         || die "firmware image is $actual bytes; a full mtd2 image is $ROOTFS_CAPACITY"
 fi
 
-# ------------------------------------------------------------------ the loader
-if [ -z "$LOADER" ]; then
-    LOADER="$LOADER_CACHE"
-    if [ ! -f "$LOADER" ]; then
-        echo "== fetching the Alpine musl loader ($ALPINE_VERSION)"
-        mkdir -p "$CACHE_DIR"
-        curl -sSL "$LOADER_URL" | tar -xzO "$LOADER_PATH_IN_TARBALL" > "$LOADER.part"
-        [ -s "$LOADER.part" ] || die "the loader was not found in $LOADER_URL"
-        mv "$LOADER.part" "$LOADER"
-    fi
-fi
-[ -f "$LOADER" ] || die "loader not found: $LOADER"
 
-# ------------------------------------------------------------------ the card image
+# ------------------------------------------------------------------ the filesystem
 if [ -n "$DEVICE" ]; then
-    IMAGE=$(mktemp "${TMPDIR:-/tmp}/tf790-card.XXXXXX.img")
-    trap 'rm -f "$IMAGE"' EXIT
-    # The image is written with dd, so the card only has to be at least this big. It is kept
-    # small on purpose: the payload is ~22 MB and there is no reason to build a whole card image.
-    device_mb=$(( $(blockdev --getsize64 "$DEVICE" 2>/dev/null || echo 0) / 1048576 ))
-    [ "$device_mb" -ge "$SIZE_MB" ] || die "$DEVICE is ${device_mb} MB, smaller than --size $SIZE_MB MB"
+    TARGET="$DEVICE"
+elif [ -n "$IMAGE" ]; then
+    TARGET="$IMAGE"
+else
+    TARGET=$(mktemp "${TMPDIR:-/tmp}/tf790-card.XXXXXX.img")
+    trap 'rm -f "$TARGET"' EXIT
 fi
 
-echo "== building a ${SIZE_MB} MB FAT32 superfloppy at $IMAGE"
-rm -f "$IMAGE"
-dd if=/dev/zero of="$IMAGE" bs=1M count="$SIZE_MB" status=none
+if [ -z "$DEVICE" ]; then
+    echo "== building a ${SIZE_MB} MB card image at $TARGET"
+    rm -f "$TARGET"
+    dd if=/dev/zero of="$TARGET" bs=1M count="$SIZE_MB" status=none
+fi
+
 # mformat writes the filesystem at sector 0 — a superfloppy, which is what S01app mounts.
-mformat -i "$IMAGE" -F -v TF790 -T $((SIZE_MB * 2048))
+# -T is the size in 512-byte sectors.
+echo "== formatting ${SIZE_MB} MB of FAT32 on $TARGET"
+mformat -i "$TARGET" -F -v TF790 -T $((SIZE_MB * 2048))
 
 # ------------------------------------------------------------------ payload
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tf790-card.XXXXXX")
@@ -211,10 +281,16 @@ fi
 
 EOF
     cat <<'EOF'
+# The vendor UI sets this to usb_host for wired projection; device mode is what carries the link.
 echo usb_device > /sys/devices/platform/soc/usbc0/otg_role 2>/dev/null
 
+# configfs has to be mounted before the gadget exists, and the gadget itself is made by a single
+# mkdir: configfs refuses to create a child of a directory that is not there yet, so `mkdir -p` on
+# the subdirectories fails and every write below it fails with "nonexistent directory".
+mount -t configfs none /sys/kernel/config 2>/dev/null
 G=/sys/kernel/config/usb_gadget/g1
-mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" 2>/dev/null
+mkdir "$G" 2>/dev/null
+mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
 echo 0x1d6b > "$G/idVendor"      # Linux Foundation
 echo 0x0104 > "$G/idProduct"     # Multifunction Composite Gadget
 echo tf790  > "$G/strings/0x409/serialnumber"
@@ -224,32 +300,68 @@ echo tf790  > "$G/configs/c.1/strings/0x409/configuration"
 echo 0xc0   > "$G/configs/c.1/bmAttributes"
 echo 250    > "$G/configs/c.1/MaxPower"
 
-[ -d "$G/functions/ncm.usb0" ] || mkdir "$G/functions/ncm.usb0" 2>/dev/null
-[ -L "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/" 2>/dev/null
+[ -d "$G/functions/ncm.usb0" ] || mkdir "$G/functions/ncm.usb0"
+[ -e "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
 
 if [ -z "$(cat "$G/UDC" 2>/dev/null)" ]; then
-    udc=$(ls /sys/class/udc 2>/dev/null | head -1)
-    [ -n "$udc" ] && echo "$udc" > "$G/UDC"
+    # No `head` on this busybox, so take the first UDC with a loop.
+    for d in /sys/class/udc/*; do
+        [ -e "$d" ] || continue
+        echo "${d##*/}" > "$G/UDC"
+        break
+    done
 fi
 
-ip addr add 192.168.77.1/24 dev usb0 2>/dev/null
-ip link set usb0 up 2>/dev/null
-echo "link up: $(ip -4 addr show usb0 2>/dev/null | grep inet)"
+# The interface is named after whichever function the kernel bound.
+for n in usb0 ncm0 usb1 rndis0; do
+    [ -d "/sys/class/net/$n" ] || continue
+    ifconfig "$n" 192.168.77.1 netmask 255.255.255.0 up
+    echo "link up: $n $(ifconfig "$n" 2>/dev/null | grep 'inet addr')"
+    break
+done
+echo "gadget: role=$(cat /sys/devices/platform/soc/usbc0/otg_role 2>/dev/null) udc=$(cat "$G/UDC" 2>/dev/null) nets=$(ls /sys/class/net)"
 EOF
 } > "$WORK/debug1"
 
 # The launcher: S01app runs this instead of the vendor UI.
 cat > "$WORK/sdvcam" <<'EOF'
 #!/bin/sh
-# Replaces the vendor UI. Runs the media client from the card.
+# Replaces the vendor UI: S01app starts this instead of /usr/bin/sdvcam, in the background.
+#
+# Everything below is logged to the card, because there is no console to watch and a client that
+# dies without a word looks exactly like a unit that never booted.
+exec >>/mnt/extsd/client.log 2>&1
+echo "=== sdvcam $(cat /proc/uptime) ==="
 export LD_LIBRARY_PATH=/usr/lib/eyesee-mpp:/usr/lib:/lib
+# A card with no host credentials is still a way to check the install: the client runs and shows
+# DISCONNECTED. These are placeholders that cannot reach anything, and client.env overrides them.
+export TF790_HOST=quic://127.0.0.1:8765
+export TF790_TOKEN=unpaired
+export TF790_QUIC_CERT_SHA256=0000000000000000000000000000000000000000000000000000000000000000
 # Sourcing does NOT export; the client reads its settings from the environment.
 if [ -r /mnt/extsd/client.env ]; then
     set -a
     . /mnt/extsd/client.env
     set +a
 fi
-exec /mnt/extsd/loader /mnt/extsd/client --watch-fbdev
+
+# The display comes up as part of the boot, so the first attempt can arrive before the
+# framebuffer or the touch device exists. Try a few times before giving up on the card.
+attempt=0
+while [ "$attempt" -lt 5 ]; do
+    attempt=$((attempt + 1))
+    /mnt/extsd/loader /mnt/extsd/client --watch-fbdev
+    status=$?
+    echo "attempt $attempt: client exited with status $status"
+    [ "$status" -eq 0 ] && break
+    sleep 3
+done
+
+# Never leave the panel on the boot screen: without this, a client that cannot start means a unit
+# that looks bricked until the card is pulled.
+echo "handing the panel back to the vendor UI"
+# The vendor UI is extremely noisy on stdout, and this log is here to explain the client.
+exec /usr/bin/sdvcam >/dev/null 2>&1
 EOF
 
 cat > "$WORK/client.env" <<EOF
@@ -275,27 +387,24 @@ fi
 for f in debug1 sdvcam; do chmod 755 "$WORK/$f"; done
 chmod 644 "$WORK/client.env"
 
-mcopy -i "$IMAGE" -o "$WORK/debug1"     ::debug1
-mcopy -i "$IMAGE" -o "$WORK/sdvcam"     ::sdvcam
-mcopy -i "$IMAGE" -o "$WORK/client.env" ::client.env
-mcopy -i "$IMAGE" -o "$CLIENT"          ::client
-mcopy -i "$IMAGE" -o "$LOADER"          ::loader
+mcopy -i "$TARGET" -o "$WORK/debug1"     ::debug1
+mcopy -i "$TARGET" -o "$WORK/sdvcam"     ::sdvcam
+mcopy -i "$TARGET" -o "$WORK/client.env" ::client.env
+mcopy -i "$TARGET" -o "$CLIENT"          ::client
+mcopy -i "$TARGET" -o "$LOADER"          ::loader
 if [ -n "$FIRMWARE" ]; then
     echo "== copying the rootfs image (this is the slow part)"
-    mcopy -i "$IMAGE" -o "$FIRMWARE"    ::newroot.img
+    mcopy -i "$TARGET" -o "$FIRMWARE"    ::newroot.img
 fi
 
 echo
 echo "== card contents"
-mdir -i "$IMAGE" ::
+mdir -i "$TARGET" ::
 
 if [ -n "$DEVICE" ]; then
-    [ "$(id -u)" = 0 ] || die "writing $DEVICE needs root (sudo --preserve-env=PATH $0 ...)"
-    echo
-    echo "== writing $DEVICE — this erases it"
-    dd if="$IMAGE" of="$DEVICE" bs=4M conv=fsync status=progress
     sync
-    echo "== done"
+    echo
+    echo "== done: $DEVICE is ready"
 else
     echo
     echo "== image ready: $IMAGE"

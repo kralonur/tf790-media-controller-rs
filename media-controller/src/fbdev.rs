@@ -58,7 +58,13 @@ impl Panel {
         let device = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(FRAMEBUFFER_DEVICE)?;
+            .open(FRAMEBUFFER_DEVICE)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("open framebuffer {FRAMEBUFFER_DEVICE}: {error}"),
+                )
+            })?;
         let (width, height) = query_screen_resolution(&device);
         let bytes = usize::try_from(width)
             .ok()
