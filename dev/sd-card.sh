@@ -41,6 +41,7 @@ TOKEN=""
 CERT=""
 USB_HOST="quic://192.168.77.2:8765"
 WIFI_HOST=""
+WIFI_FILE=""
 TRANSPORT="usb"
 
 die() { echo "sd-card: $*" >&2; exit 1; }
@@ -68,14 +69,19 @@ usage: sd-card.sh (--image FILE | --device /dev/sdX) [options]
   --token TOKEN       media host token            (default: none, the UI starts unpaired)
   --cert SHA256       host certificate fingerprint (64 hex characters)
   --usb-host URL      media host over the USB link (default quic://192.168.77.2:8765)
-  --wifi-host URL     media host over the LAN      (default: none)
+  --wifi-host URL     media host over the LAN (default: this PC's LAN address when --wifi is
+                      used, otherwise none)
+  --wifi FILE         put Wi-Fi credentials on the card as wifi.txt, so the panel joins that
+                      network and remembers it: ssid=NAME and psk=PASSWORD, one per line. Also
+                      records this PC's LAN address as the panel's Wi-Fi endpoint
   --transport usb|wifi  which endpoint to start with (default usb)
 
 On the first boot the card backs up the currently installed firmware and the licensed
 projection libraries. On a previously flashed unit, that is NOT the stock firmware.
 
-The card always gets debug1 (the USB link), sdvcam (the launcher), client, loader and
-client.env — short names, because FAT 8.3 is what the vendor's own hooks use. Without
+The card always gets debug1 (the USB link), sdvcam (the launcher), client, loader,
+client.env and wifi.sh (Wi-Fi setup) — short names, because FAT 8.3 is what the vendor's own
+hooks use. A wifi.txt beside them (ssid=NAME, psk=PASSWORD) is remembered on the unit. Without
 --firmware the unit boots into the client and nothing is written to flash.
 EOF
 }
@@ -97,6 +103,7 @@ while [ $# -gt 0 ]; do
         --cert)      CERT=${2:?}; shift 2 ;;
         --usb-host)  USB_HOST=${2:?}; shift 2 ;;
         --wifi-host) WIFI_HOST=${2:?}; shift 2 ;;
+        --wifi)      WIFI_FILE=${2:?}; shift 2 ;;
         --transport) TRANSPORT=${2:?}; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *)           die "unknown argument: $1 (try --help)" ;;
@@ -105,6 +112,23 @@ done
 
 [ -n "$IMAGE" ] || [ -n "$DEVICE" ] || die "pass --image or --device (try --help)"
 [ -z "$IMAGE" ] || [ -z "$DEVICE" ] || die "pass either --image or --device, not both"
+if [ -n "$WIFI_FILE" ]; then
+    [ -f "$WIFI_FILE" ] || die "wifi file not found: $WIFI_FILE"
+    grep -q '^ssid=' "$WIFI_FILE" || die "$WIFI_FILE has no ssid= line (see --help)"
+fi
+
+# The panel is given one fixed address for the host over the LAN, so default to the address this
+# machine would use to reach the network the panel is joining. --wifi-host overrides it.
+if [ -n "$WIFI_FILE" ] && [ -z "$WIFI_HOST" ]; then
+    lan_ip=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    if [ -n "$lan_ip" ]; then
+        WIFI_HOST="quic://$lan_ip:8765"
+        echo "== Wi-Fi endpoint: $WIFI_HOST (this PC's LAN address; --wifi-host overrides it)"
+    else
+        echo "== note: could not work out this PC's LAN address, so the panel's Wi-Fi endpoint" >&2
+        echo "   stays unset; pass --wifi-host quic://<this-pc>:8765 to set it" >&2
+    fi
+fi
 
 # ------------------------------------------------------------------ the loader
 if [ -z "$LOADER" ]; then
@@ -383,6 +407,19 @@ if [ -r /mnt/extsd/client.env ]; then
     set +a
 fi
 
+# The card's settings are written to the unit, so a token, certificate or address change is a card
+# boot rather than a reflash. In a flashed unit /overlay/upperdir shadows the image's
+# /etc/tf790.env; on stock firmware nothing reads it and it is simply kept for later.
+if [ -r /mnt/extsd/client.env ] && mkdir -p /overlay/upperdir/etc 2>/dev/null; then
+    cat /mnt/extsd/client.env > /overlay/upperdir/etc/tf790.env \
+        && chmod 600 /overlay/upperdir/etc/tf790.env \
+        && echo "settings: written to the unit"
+fi
+
+# Wi-Fi, from wifi.txt on this card or from what the unit already remembers. Never fatal: the
+# panel has to come up even when the network does not.
+[ -x /mnt/extsd/wifi.sh ] && /mnt/extsd/wifi.sh /mnt/extsd
+
 # The display comes up as part of the boot, so the first attempt can arrive before the
 # framebuffer or the touch device exists. Try a few times before giving up on the card.
 attempt=0
@@ -428,6 +465,8 @@ chmod 644 "$WORK/client.env"
 mcopy -i "$TARGET" -o "$WORK/debug1"     ::debug1
 mcopy -i "$TARGET" -o "$WORK/sdvcam"     ::sdvcam
 mcopy -i "$TARGET" -o "$WORK/client.env" ::client.env
+mcopy -i "$TARGET" -o "$SCRIPT_DIR/tf790-wifi.sh" ::wifi.sh
+[ -z "$WIFI_FILE" ] || mcopy -i "$TARGET" -o "$WIFI_FILE" ::wifi.txt
 mcopy -i "$TARGET" -o "$CLIENT"          ::client
 mcopy -i "$TARGET" -o "$LOADER"          ::loader
 if [ -n "$FIRMWARE" ]; then

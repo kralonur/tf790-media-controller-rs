@@ -119,12 +119,16 @@
               '';
             };
 
-          sdCard = devScript "sd-card" "sd-card.sh" [
-            pkgs.mtools
-            pkgs.curl
-            pkgs.gnutar
-            pkgs.openssl
-          ];
+          sdCard = devScript "sd-card" "sd-card.sh" (
+            [
+              pkgs.mtools
+              pkgs.curl
+              pkgs.gnutar
+              pkgs.openssl
+            ]
+            # `ip route get` is how --wifi works out this PC's LAN address for the panel.
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.iproute2 ]
+          );
           rootfsImage = devScript "rootfs-image" "mkrootfs-image.sh" [ pkgs.squashfs-tools ];
 
           # The host is its own program: it serves players on this machine and knows nothing about

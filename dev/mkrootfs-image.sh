@@ -36,6 +36,7 @@ usage: mkrootfs-image.sh --stock STOCK-ROOTFS.bin --out NEW.mtd2.img [options]
   --env FILE       settings file to install as /etc/tf790.env (mode 600)
   --drop-vendor-ui also remove the recorder UI and the projection libraries — exactly what the
                    vendor's own upgrade payload omits. Frees ~5 MB, loses phone projection.
+                   wpa_supplicant is kept: it is what joins the panel to a Wi-Fi network.
 
 The stock image is extracted, the client is installed as /usr/bin/tf790-media-client, and
 /usr/bin/sdvcam becomes a launcher for it, so the unit boots into this client instead of the
@@ -90,8 +91,10 @@ unsquashfs -no-progress -ignore-errors -no-exit-code -d "$ROOT" "$STOCK" 2>&1 \
 
 if [ "$DROP_VENDOR_UI" = 1 ]; then
     echo "== dropping the recorder UI and the projection libraries (as the vendor's OTA does)"
+    # wpa_supplicant is kept: it is the only Wi-Fi client that matches this firmware, and it is
+    # what joins the panel to a network.
     rm -f "$ROOT/usr/bin/sdvcam" "$ROOT/usr/bin/gocsdk" "$ROOT/usr/bin/mdnsd" \
-          "$ROOT/usr/sbin/wpa_supplicant" "$ROOT/usr/sbin/hostapd" "$ROOT/usr/sbin/udhcpd"
+          "$ROOT/usr/sbin/hostapd" "$ROOT/usr/sbin/udhcpd"
     rm -f "$ROOT"/usr/lib/eyesee-mpp/libzlink.so "$ROOT"/usr/lib/eyesee-mpp/libzlink-main.so \
           "$ROOT"/usr/lib/eyesee-mpp/libzjcarlife.so "$ROOT"/usr/lib/eyesee-mpp/libzjAirPlay.so \
           "$ROOT"/usr/lib/eyesee-mpp/libzbt-main.so "$ROOT"/usr/lib/eyesee-mpp/libAudioStream.so \
@@ -102,6 +105,10 @@ echo "== installing the client"
 mkdir -p "$ROOT/usr/lib/tf790" "$ROOT/etc"
 cp "$CLIENT" "$ROOT/usr/bin/tf790-media-client"
 cp "$LOADER" "$ROOT/usr/lib/tf790/ld-musl-armhf.so.1"
+# Wi-Fi is started by the launcher from the credentials in /overlay, so the script that does it
+# ships in the image as well.
+cp "$SCRIPT_DIR/tf790-wifi.sh" "$ROOT/usr/bin/tf790-wifi"
+chmod 755 "$ROOT/usr/bin/tf790-wifi"
 # Both are executed: the loader runs the client, so it is not a library here. A squashfs keeps the
 # mode it is given, unlike the FAT card where the mount supplies one.
 chmod 755 "$ROOT/usr/bin/tf790-media-client" "$ROOT/usr/lib/tf790/ld-musl-armhf.so.1"
@@ -168,6 +175,10 @@ for n in usb0 ncm0 usb1 rndis0; do
     echo "link up: $n $(ifconfig "$n" 2>/dev/null | grep 'inet addr')"
     break
 done
+
+# Wi-Fi, from a wifi.txt on a card in the slot or from what the unit already remembers. Never
+# fatal: the panel has to come up even when the network does not.
+[ -x /usr/bin/tf790-wifi ] && /usr/bin/tf790-wifi /mnt/extsd
 
 # The display comes up as part of the boot, so the first attempt can arrive before the framebuffer
 # or the touch device exists.

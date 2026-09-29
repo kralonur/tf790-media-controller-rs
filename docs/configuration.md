@@ -2,8 +2,20 @@
 
 ## Connection settings
 
-Set these in the app's environment — the card and image helpers write them into `client.env` /
-`/etc/tf790.env` for you:
+The client reads these from its environment, and they live on the unit rather than being frozen in
+the firmware. In order of precedence:
+
+| Where | What it is |
+|---|---|
+| `/mnt/extsd/client.env` on a card | used directly when the client runs from the card |
+| `/overlay/upperdir/etc/tf790.env` | the unit's own copy, written by the card's launcher on every card boot; it shadows the image's file |
+| `/etc/tf790.env` in the image | what a freshly flashed unit starts with |
+
+Changing any of them is therefore a card boot — put the new `client.env` on a card, which the card
+helper writes for you — or an edit of the unit's file over a shell; neither needs a reflash. A
+`wifi.txt` beside it changes just the network ([the Wi-Fi link](#the-wi-fi-link)). There is no
+editor on the panel itself: the settings screen switches between configured endpoints and sets
+brightness.
 
 | Variable | Meaning |
 |---|---|
@@ -28,6 +40,71 @@ is not persisted — after a reboot the unit starts on `TF790_TRANSPORT` again. 
 A missing or wrong token, endpoint or fingerprint shows on the panel as `DISCONNECTED` with
 `timed out`. The interface itself keeps running, so a connection problem never looks like a broken
 install.
+
+## The USB link
+
+The unit's cable is the USB link: CDC-NCM, the unit at `192.168.77.1`, the PC at `192.168.77.2`,
+and the panel dials the PC. Setting it up is a PC-side command plus a `ping` test, and the address
+is lost on every device reboot — [device access](device-access.md#the-pc-side) has both, plus a
+NetworkManager profile that keeps it. `TF790_USB_HOST` is this link's endpoint, and it needs no
+firewall rule.
+
+## The Wi-Fi link
+
+The panel joins your network as a station and then reaches the host over the LAN. The credentials
+go on the SD card root as `wifi.txt`, one setting per line:
+
+```
+ssid=my-network
+psk=your-passphrase
+```
+
+Boot once with that card: the launcher installs the file as `/overlay/tf790/wifi.conf` (mode 600)
+and joins the network. `/overlay` is the unit's writable JFFS2 partition, the same one both install
+paths use, so the network is remembered on the unit — a permanent install joins it **with no card
+at all**, and the SD-card install joins it whenever this client is running. A `wifi.txt` on the
+card wins while it is there, so changing networks is the same edit and one boot. An empty `psk=`
+means an open network; the credentials are plaintext, like any wpa_supplicant configuration.
+
+`dev/sd-card.sh --wifi FILE` puts the file on the card and, unless `--wifi-host` overrides it,
+records this PC's LAN address as the panel's Wi-Fi endpoint (`TF790_WIFI_HOST`); the image builder
+takes it in the `--env` file. The panel is given one fixed address, so give the host PC a stable
+one — a DHCP reservation or a static address — or this link breaks when it moves
+([what to do if it does](#when-the-host-moves-or-is-regenerated)).
+
+The host listens on UDP 8765 and the panel dials it, so this link needs that port open on the PC's
+firewall; the USB link needs no rule, and the unit needs nothing either:
+
+```sh
+sudo firewall-cmd --permanent --add-port=8765/udp && sudo firewall-cmd --reload   # firewalld
+sudo ufw allow 8765/udp                                                            # ufw
+```
+
+On nftables or iptables, add the equivalent inbound `udp dport 8765 accept` rule on the LAN
+interface. `ss -lunp | grep 8765` shows what the host is actually listening on, and `TF790_BIND`
+can narrow that to one address — do not narrow it to the USB address if the panel should also
+reach it over Wi-Fi. A firewall that drops the packets looks exactly like a wrong address:
+`DISCONNECTED` with `timed out`.
+
+## When the host moves or is regenerated
+
+Everything the panel needs — the host's address, the shared token and the certificate fingerprint —
+is given to it at build time and then kept on the unit
+([where](#connection-settings)). Change anything on the host side and the panel keeps trying the
+old values: `DISCONNECTED` with `timed out`, while the client itself runs fine.
+
+| What changed | What the panel does | What to do |
+|---|---|---|
+| The PC's LAN address (DHCP lease moved) | The Wi-Fi endpoint stops connecting; the USB endpoint is unaffected, since that address did not change | Build the card again — `--wifi` re-derives the address — and boot the unit once with it |
+| `~/.config/tf790` deleted, or the host started with new `TF790_TOKEN` / `TF790_QUIC_CERT` | The token or fingerprint no longer matches, and the host logs no new client | Same: build the card again, which reads the current token and certificate out of `~/.config/tf790` (`--host-config DIR` elsewhere), and boot the unit once |
+| The panel is taken to a different network | The panel joins whatever `wifi.txt` says and dials the same host address | If the host is not reachable there, give it an address on that network and set `TF790_WIFI_HOST` to it |
+
+One card boot is enough, and it is permanent: the card's launcher writes its `client.env` to
+`/overlay/upperdir/etc/tf790.env` on the unit, which shadows the image's copy from then on. Nothing
+has to be reflashed, and the card comes straight back out. The same file can also be edited
+directly over a shell — the card's `debug1` hook can give you one
+([device access](device-access.md)) — and takes effect on the next boot. Rebuilding the image
+(`--env`) is only worth doing when the firmware itself should carry the current values.
 
 ## Host settings
 

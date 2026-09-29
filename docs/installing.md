@@ -34,14 +34,19 @@ The settings the client itself reads are in [configuration](configuration.md#con
 ## A — Run from the SD card
 
 ```sh
-nix run .#sd-card -- --device /dev/sdX
+nix run .#sd-card -- --device /dev/sdX --wifi wifi.txt
 ```
+
+`wifi.txt` is your network (`ssid=`, `psk=`), and `--wifi` is what puts the panel on it.
 
 With the media host running, that is the whole command: the card takes the host's token and
 certificate out of `~/.config/tf790`, and derives the fingerprint from the certificate itself.
 `--host-config DIR` reads them from somewhere else, and `--token` / `--cert` / `--usb-host` /
-`--wifi-host` set the values by hand. Without credentials the helper **stops** rather than build a
-card that can never connect; `--unpaired` asks for that card on purpose.
+`--wifi-host` set the values by hand. `--wifi FILE` puts Wi-Fi credentials on the card as
+`wifi.txt` and, unless `--wifi-host` says otherwise, records this PC's LAN address as the panel's
+Wi-Fi endpoint — [both links](configuration.md#the-wi-fi-link). Without credentials the helper
+**stops** rather than build a card that can never connect; `--unpaired` asks for that card on
+purpose.
 
 `/dev/sdX` is your card reader, and **it gets erased**. It is checked before anything is written: a
 device that is not removable, or that has anything mounted on it, is refused — `--force-device`
@@ -57,6 +62,8 @@ The card ends up with:
 | `client` | the client binary |
 | `loader` | the musl loader the client is executed through |
 | `client.env` | the settings above |
+| `wifi.sh` | joins the network from `wifi.txt` and remembers it on the unit |
+| `wifi.txt` | your network, copied in by `--wifi`; the unit keeps its own copy, so the card does not need it after the first boot |
 
 Short names on purpose: the vendor's own hooks are 8.3, and FAT long-name support is one more
 thing to get wrong for nothing.
@@ -108,9 +115,13 @@ The image is built from **your own** rootfs, so nothing vendor-specific is redis
 matches your firmware revision. `--drop-vendor-ui` removes the recorder UI and the projection
 libraries — exactly what the vendor's own upgrade payload omits — and it is usually required: the
 vendor tree plus a 9 MB client comes to **13.6 MB** against a 12.4 MB partition, so without it the
-script stops and prints the numbers instead of producing an image that cannot be written.
+script stops and prints the numbers instead of producing an image that cannot be written. The Wi-Fi
+client is kept, so a flashed unit joins its network with no card at all
+([the Wi-Fi link](configuration.md#the-wi-fi-link)).
 
-`--env` installs your settings as `/etc/tf790.env` (mode 600 — it holds the token).
+`--env` installs your settings as `/etc/tf790.env` (mode 600 — it holds the token). That file is
+also where `TF790_WIFI_HOST` goes if the panel should reach the host over Wi-Fi; a `client.env`
+written by the card helper is the same format and can be passed straight in.
 
 On a stock unit the launcher replaces `/usr/bin/sdvcam`, the vendor's own hook point for "your app
 is the UI". An image can equally be wired into the boot sequence directly — the client does not

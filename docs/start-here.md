@@ -38,8 +38,12 @@ not as a service; the player you want to control has to expose MPRIS; and volume
 
 ```sh
 nix run                                  # builds the ARM client, ~2 minutes
-nix run .#sd-card -- --device /dev/sdX
+nix run .#sd-card -- --device /dev/sdX --wifi wifi.txt
 ```
+
+`wifi.txt` is your network: `ssid=` and `psk=`, one per line. `--wifi` copies it onto the card and
+records this PC's LAN address as the panel's Wi-Fi endpoint, so the panel reaches the host over
+either link.
 
 It reads the media host's token and certificate by itself, so the host has to have started once
 already — the step above. It says so when it finds none. `--host-config DIR` points it at a
@@ -49,26 +53,34 @@ different host, and `--token` / `--cert` set the values by hand.
 is plain shell: install `mtools`, `curl` and `tar`, then run `./dev/sd-card.sh --device /dev/sdX`
 — [details](installing.md#without-nix).
 
-This card does three jobs, in this order:
+This card does four jobs, in this order:
 
 1. **Backs up your unit** — the firmware and the licensed projection libraries, onto the card,
    before anything else touches it. [What and why](recovery.md#back-up-first).
 2. **Gives you a root shell** over the USB link, if you ever want to look inside.
    [How that works](device-access.md).
 3. **Runs the client** in place of the vendor UI. [All the options](installing.md#a--run-from-the-sd-card).
+4. **Joins your Wi-Fi** and remembers the network on the unit, so the panel keeps working without
+   the card. [Both links](configuration.md#the-wi-fi-link).
 
 ## 3. Boot it, then take the backup off the card
 
 Power the unit off, put the card in, power on, wait about 30 seconds.
 
-The panel then dials your PC over the USB cable, at `192.168.77.2`, so the PC has to answer there.
-The unit's cable creates a network interface when it is plugged in — the one that was not in
-`ip -br link` before — and it needs that address:
+The panel dials your PC over one of two links, and the settings panel switches between them:
 
-```sh
-ip -br link                                            # enp…u… is the unit
-sudo ip addr add 192.168.77.2/24 dev <that interface>
-```
+- **USB** — the unit's cable creates a network interface when it is plugged in, and the panel dials
+  `192.168.77.2`, so the PC needs that address:
+
+  ```sh
+  ip -br link                                            # enp…u… is the unit
+  sudo ip addr add 192.168.77.2/24 dev <that interface>
+  ```
+
+- **Wi-Fi** — already done: the card put the panel on your network and the unit remembers it, so
+  this link needs nothing on the PC beyond the host running.
+
+Either way:
 
 - The panel should show this client: a dark screen with an album-art placeholder, and whatever your
   PC is playing. That is the whole install — everything after this is optional.
@@ -79,9 +91,10 @@ sudo ip addr add 192.168.77.2/24 dev <that interface>
   [recovery → symptoms](recovery.md#symptoms-and-what-they-mean).
 - A client that cannot start hands the panel back to the vendor UI rather than leaving it on the
   boot screen, so a broken card is a card to fix, not a unit that looks dead.
-- `DISCONNECTED` with `timed out` means the address above is missing or wrong. It is lost on every
-  device reboot, and [the PC side](device-access.md#the-pc-side) has the `ping` test and the
-  NetworkManager profile that keeps it.
+- `DISCONNECTED` with `timed out` means the link you are on cannot reach the host. Over USB that is
+  the address above, lost on every device reboot — [the PC side](device-access.md#the-pc-side) has
+  the `ping` test and the NetworkManager profile that keeps it. Over Wi-Fi it is the PC's firewall
+  or an address that has moved — [the Wi-Fi link](configuration.md#the-wi-fi-link).
 
 ## 4. If you skipped the host
 

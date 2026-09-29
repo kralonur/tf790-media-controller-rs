@@ -119,6 +119,9 @@ the network is misconfigured.
 Recovering from the first two is a power cycle. Recovering from a broken `uboot`/`env` needs a
 CH341A (or Allwinner FEL mode, unverified on V533).
 
+The one thing this project writes to `/overlay` is the Wi-Fi credentials:
+`/overlay/tf790/wifi.conf`, a few hundred bytes, mode 600, plaintext.
+
 ## The recovery ladder
 
 1. **Power cycle.** Nothing in the SD-card paths writes flash, and `otg_role`, the display
@@ -161,7 +164,7 @@ md5sum /tmp/verify.bin          # compare with the image on the PC
 | `debug1` seems ignored | Same, plus: check `/mnt/extsd/debug1.log` |
 | Device looks dead, no UI, no recording | A blocking `debug1` — it runs synchronously and holds the boot |
 | Stuck on the vendor boot screen | The client exited and nothing drew the UI: `client.log` on the card names the device it could not open. A card built from this repository hands the panel back to the vendor UI instead of leaving it there |
-| `DISCONNECTED / timed out` on the panel | Token, endpoint or cert fingerprint wrong; the client is running fine |
+| `DISCONNECTED / timed out` on the panel | Token, endpoint or cert fingerprint wrong; the client is running fine. Over Wi-Fi, also check the PC's firewall allows UDP 8765 — [firewall](configuration.md#the-wi-fi-link) — and that the host's address or credentials did not change — [when the host moves](configuration.md#when-the-host-moves-or-is-regenerated) |
 | `getrandom: symbol not found` | The loader is too old — [what the client needs](installing.md#what-has-to-exist-on-the-device) |
 | Client starts unpaired, `set TF790_HOST` | The launcher sourced the config without exporting it — `set -a` |
 | `ping` fails but USB is enumerated | Kernel is hung or the boot did not complete — power cycle |
