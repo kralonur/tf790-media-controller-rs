@@ -23,6 +23,9 @@ const DEFAULT_HEIGHT: u32 = 600;
 const FRAMEBUFFER_DEVICE: &str = "/dev/fb0";
 // The TF790 framebuffer exposes two 32-bit panel buffers in its shared-memory window.
 const FRAMEBUFFER_BUFFER_COUNT: usize = 2;
+// 16x16 tiles keep both sides of the transpose cache-local; native copy benchmarks favour
+// this size over the original full-height stride and 8/32/64-pixel alternatives.
+const BLIT_TILE_SIZE: usize = 16;
 // FBIOGET_VSCREENINFO from the Linux framebuffer UAPI.
 const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
 // LCD brightness ioctl command IDs from the Allwinner display-engine UAPI.
@@ -65,7 +68,7 @@ impl Panel {
                     format!("open framebuffer {FRAMEBUFFER_DEVICE}: {error}"),
                 )
             })?;
-        let (width, height) = query_screen_resolution(&device);
+        let (width, height) = query_screen_resolution(&device)?;
         let bytes = usize::try_from(width)
             .ok()
             .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
@@ -156,16 +159,11 @@ impl Panel {
         let y0 = y0.min(height);
         let x1 = x1.min(width);
         let y1 = y1.min(height);
-        for y in y0..y1 {
-            let row = &pixels[y * width..y * width + width];
-            for (x, &pixel) in row.iter().enumerate().take(x1).skip(x0) {
-                // The display engine scans the buffer transposed and vertically flipped.
-                let destination = x * height + (height - 1 - y);
-                // SAFETY: bounds above ensure `destination < width * height`, which is the
-                // first of the two mapped panel buffers; the map is u32-aligned by mmap.
-                unsafe { self.pixels.as_ptr().add(destination).write(pixel) };
-            }
-        }
+        // SAFETY: the mmap owns two width*height u32 buffers; this exclusive borrow covers
+        // only the first. The panel cannot be accessed elsewhere during this method call.
+        let destination =
+            unsafe { std::slice::from_raw_parts_mut(self.pixels.as_ptr(), width * height) };
+        transpose_region(pixels, destination, width, height, (x0, y0, x1, y1));
     }
 }
 
@@ -179,6 +177,12 @@ impl Drop for Panel {
 pub fn write(app: &App) -> io::Result<()> {
     let mut panel = Panel::open()?;
     let geometry = app.geometry();
+    if geometry != panel.geometry() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixture geometry does not match the framebuffer",
+        ));
+    }
     let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
     let mut frame = FrameBuffer::new(geometry);
     let _ = app::draw(
@@ -302,7 +306,7 @@ fn brightness_percent_from_raw(raw: u32) -> u32 {
     ((raw.min(255) * 100 + 127) / 255).clamp(MIN_BRIGHTNESS_PERCENT, 100)
 }
 
-fn query_screen_resolution(device: &File) -> (u32, u32) {
+fn query_screen_resolution(device: &File) -> io::Result<(u32, u32)> {
     let mut screen = std::mem::MaybeUninit::<FbVarScreeninfo>::zeroed();
     // SAFETY: `FbVarScreeninfo` has the Linux UAPI layout through the fields we read and
     // padding for the remaining fields; ioctl initializes the complete struct on success.
@@ -311,10 +315,63 @@ fn query_screen_resolution(device: &File) -> (u32, u32) {
     if result == 0 {
         // SAFETY: the successful ioctl wrote a complete `FbVarScreeninfo` above.
         let screen = unsafe { screen.assume_init() };
-        if screen.xres > 0 && screen.yres > 0 {
-            return (screen.xres, screen.yres);
+        if screen.xres == 0 || screen.yres == 0 || screen.bits_per_pixel != 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "framebuffer requires nonzero dimensions and 32-bit pixels",
+            ));
         }
+        return Ok((screen.xres, screen.yres));
     }
 
-    (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+    Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+}
+
+fn transpose_region(
+    source: &[u32],
+    destination: &mut [u32],
+    width: usize,
+    height: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+) {
+    // The display scans the image transposed and vertically flipped. Tile both reads and
+    // writes instead of touching a new destination cache line for each source pixel.
+    for tile_y in (y0..y1).step_by(BLIT_TILE_SIZE) {
+        for tile_x in (x0..x1).step_by(BLIT_TILE_SIZE) {
+            for x in tile_x..(tile_x + BLIT_TILE_SIZE).min(x1) {
+                for y in tile_y..(tile_y + BLIT_TILE_SIZE).min(y1) {
+                    destination[x * height + height - 1 - y] = source[y * width + x];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Wrong transpose bounds corrupt scanout. Test odd dimensions and partial edge tiles
+    // against the original scalar mapping without needing access to fb0.
+    #[test]
+    fn tiled_blit_matches_scanout_mapping() {
+        let (width, height) = (53, 37);
+        let source: Vec<u32> = (0..width * height).map(|index| index as u32).collect();
+        for (x0, y0, x1, y1) in [
+            (0, 0, width, height),
+            (3, 7, 52, 36),
+            (52, 36, 53, 37),
+            (9, 9, 9, 9),
+        ] {
+            let mut reference = vec![u32::MAX; width * height];
+            let mut actual = reference.clone();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    reference[x * height + height - 1 - y] = source[y * width + x];
+                }
+            }
+            transpose_region(&source, &mut actual, width, height, (x0, y0, x1, y1));
+            assert_eq!(actual, reference);
+        }
+    }
 }

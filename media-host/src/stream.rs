@@ -1,4 +1,4 @@
-//! The QUIC side: authenticate one client, stream state and artwork, apply its commands.
+//! Concurrent QUIC sessions backed by one serialized, asynchronous player worker.
 
 use std::{
     fs::File,
@@ -8,35 +8,42 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use media_protocol::{ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot};
+use media_protocol::{
+    ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot,
+    framing::{
+        ALPN_PROTOCOL, JsonReader, MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION, write_json,
+    },
+};
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader, Lines},
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
     time::timeout,
 };
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use super::{
     artwork,
     config::Config,
     credentials::Credentials,
-    players::{Events, Players, Poll},
+    players::{Players, Poll},
 };
 
-// A client authenticates first and then talks; if the first frame does not arrive, the connection
-// is not worth keeping.
+// Bound the complete handshake, first stream and authentication record, not just its last read.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
-// How long the connection waits on the client between polls, so a command is applied promptly
-// without spinning.
-const COMMAND_POLL: Duration = Duration::from_millis(100);
-// How often the position is re-asserted even when nothing changed, so a client that missed a
-// frame or drifted cannot stay wrong; a client advances the position locally in between.
+// Eight sessions (including pending handshakes) bound task and artwork memory use.
+const MAX_CLIENTS: usize = 8;
+// Serialize short command bursts against the shared player selection with bounded backpressure.
+const COMMAND_QUEUE_CAPACITY: usize = 32;
+// Quiet playback needs only a fresh clock anchor every thirty seconds.
 const POSITION_RESYNC: Duration = Duration::from_secs(30);
-// A client asks for the pixel size it will draw covers at; outside this range the request is not
-// one this host can serve.
-const ARTWORK_SIZE_RANGE: std::ops::RangeInclusive<u32> = 32..=2048;
-// Players round their own reported position; a difference under this is not a seek.
-const POSITION_SLACK_US: i64 = 1_000_000;
+// Artwork dimensions accepted by the existing host protocol.
+const ARTWORK_SIZE_RANGE: std::ops::RangeInclusive<u32> =
+    MIN_ARTWORK_DIMENSION..=MAX_ARTWORK_DIMENSION;
+// Player rounding within one second does not indicate a seek.
+const POSITION_SLACK_US: u64 = 1_000_000;
+// A blocked peer must not retain an application write indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn server_config(credentials: &Credentials) -> Result<quinn::ServerConfig> {
     let certificates = rustls_pemfile::certs(&mut BufReader::new(
@@ -53,168 +60,243 @@ pub fn server_config(credentials: &Credentials) -> Result<quinn::ServerConfig> {
             .with_context(|| format!("cannot read {}", credentials.key.display()))?,
     ))?
     .context("the private key file contains no key")?;
-
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certificates, key)?;
-    // The ALPN the client offers; nothing else is accepted.
-    tls.alpn_protocols = vec![b"tf790-media/2".to_vec()];
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    // Only one bidirectional control stream is part of this protocol; clients never open uni streams.
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
-pub async fn serve(config: Config, credentials: Credentials, mut players: Players) -> Result<()> {
-    let endpoint = quinn::Endpoint::server(server_config(&credentials)?, config.bind)?;
-    info!(address = %config.bind, "listening");
+struct CommandRequest {
+    command: ClientCommand,
+    reply: oneshot::Sender<std::result::Result<(), String>>,
+}
 
-    // One client at a time: the player selection is shared state.
-    while let Some(incoming) = endpoint.accept().await {
-        let connection = match incoming.await {
-            Ok(connection) => connection,
-            Err(error) => {
-                warn!(%error, "handshake failed");
-                continue;
-            }
-        };
-        match Client::connect(connection, &credentials.token).await {
-            Ok(client) => {
-                if let Err(error) = client.serve(&mut players, &config).await {
-                    warn!(%error, "client disconnected");
+pub async fn serve(config: Config, credentials: Credentials, players: Players) -> Result<()> {
+    let endpoint = quinn::Endpoint::server(server_config(&credentials)?, config.bind)?;
+    info!(address = %endpoint.local_addr()?, "listening");
+    let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+    let (states, initial) = watch::channel(None::<Arc<Poll>>);
+    drop(initial);
+    let mut worker = JoinSet::new();
+    worker.spawn(run_players(
+        players,
+        config.interval,
+        states.clone(),
+        receiver,
+    ));
+    let mut clients = JoinSet::new();
+    let token: Arc<str> = credentials.token.into();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            result = &mut shutdown => { result?; break; },
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break; };
+                if clients.len() >= MAX_CLIENTS { incoming.refuse(); continue; }
+                let token = Arc::clone(&token);
+                let commands = commands.clone();
+                let states = states.clone();
+                clients.spawn(async move {
+                    let client = timeout(AUTH_TIMEOUT, async {
+                        let connection = incoming.await?;
+                        Client::connect(connection, &token).await
+                    }).await.context("client authentication timed out")??;
+                    client.serve(states.subscribe(), commands).await
+                });
+            },
+            result = clients.join_next(), if !clients.is_empty() => {
+                match result {
+                    Some(Ok(Err(error))) => warn!(%error, "client disconnected"),
+                    Some(Err(error)) => warn!(%error, "client task failed"),
+                    _ => {},
                 }
-            }
-            Err(error) => warn!(%error, "client rejected"),
+            },
+            result = worker.join_next() => {
+                result.context("player worker stopped")???;
+                bail!("player worker stopped");
+            },
         }
+    }
+    endpoint.close(quinn::VarInt::from_u32(0), b"host shutting down");
+    // JoinSet aborts and drops every client, artwork worker and D-Bus watcher on exit.
+    Ok(())
+}
+
+async fn shutdown_signal() -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => { result?; },
+        _ = terminate.recv() => {},
     }
     Ok(())
 }
 
-/// One connected client: its streams, what it has already been told, and the size it asked for.
+async fn run_players(
+    mut players: Players,
+    interval: Duration,
+    states: watch::Sender<Option<Arc<Poll>>>,
+    mut commands: mpsc::Receiver<CommandRequest>,
+) -> Result<()> {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut force_sync = false;
+        tokio::select! {
+            _ = ticks.tick() => {},
+            () = players.changed() => {},
+            request = commands.recv() => {
+                let Some(request) = request else { return Ok(()); };
+                let result = players.apply(&request.command).await.map_err(|error| error.to_string());
+                force_sync = result.is_ok() && !matches!(request.command, ClientCommand::Volume { .. } | ClientCommand::Mute { .. });
+                let _ = request.reply.send(result);
+            },
+        }
+        let events = players.take_events();
+        if states.receiver_count() == 0 {
+            // Don't spawn wpctl or query players when no screen is connected.
+            states.send_replace(None);
+            continue;
+        }
+        match players.poll().await {
+            Ok(mut poll) => {
+                poll.state.position_sync = force_sync || events.seeked;
+                states.send_replace(Some(Arc::new(poll)));
+            }
+            Err(error) => warn!(%error, "cannot refresh player state"),
+        }
+    }
+}
+
 struct Client {
     connection: Connection,
     send: SendStream,
-    lines: Lines<AsyncBufReader<RecvStream>>,
+    receive: JsonReader<RecvStream>,
     artwork_size: (u32, u32),
     sync: Sync,
 }
 
 impl Client {
     async fn connect(connection: Connection, token: &str) -> Result<Self> {
-        let (send, receive) = connection.accept_bi().await?;
-        let mut lines = AsyncBufReader::new(receive).lines();
-        let auth_line = timeout(AUTH_TIMEOUT, lines.next_line())
-            .await
-            .context("the client did not authenticate in time")?
-            .context("the client hung up while authenticating")?
-            .context("the client sent no auth frame")?;
-        let auth: AuthRequest = serde_json::from_str(&auth_line)?;
+        let (mut send, receive) = connection.accept_bi().await?;
+        let mut receive = JsonReader::new(receive);
+        let auth: AuthRequest = receive
+            .receive()
+            .await?
+            .context("client sent no authentication")?;
         if auth.token != token {
-            // Tell the client why before dropping it: it shows the message, which beats waiting for
-            // a timeout that looks like a network problem.
-            let mut send = send;
-            let message = serde_json::to_string(&ServerMessage::Error {
-                message: "unauthorized".to_owned(),
-            })?;
-            let _ = send.write_all(message.as_bytes()).await;
-            let _ = send.write_all(b"\n").await;
-            let _ = send.finish();
-            connection.close(quinn::VarInt::from_u32(1), b"unauthorized");
-            bail!("the token does not match");
+            write_json(
+                &mut send,
+                &ServerMessage::Error {
+                    message: "unauthorized; check TF790_TOKEN".to_owned(),
+                },
+            )
+            .await?;
+            send.finish()?;
+            // Let the error reach the panel instead of racing it with CONNECTION_CLOSE.
+            let _ = send.stopped().await;
+            bail!("client token does not match");
         }
-
-        // The client is the authority on its own screen: it sends the size it will draw covers at,
-        // so the host never has to guess or keep a default in step with it.
         let artwork_size = (auth.artwork_width, auth.artwork_height);
         if !ARTWORK_SIZE_RANGE.contains(&artwork_size.0)
             || !ARTWORK_SIZE_RANGE.contains(&artwork_size.1)
         {
             bail!(
-                "the client asked for {}x{} artwork, outside {}..={}",
-                artwork_size.0,
-                artwork_size.1,
+                "requested artwork dimensions are outside {}..={}",
                 ARTWORK_SIZE_RANGE.start(),
                 ARTWORK_SIZE_RANGE.end()
             );
         }
-        info!(
-            remote = %connection.remote_address(),
-            width = artwork_size.0,
-            height = artwork_size.1,
-            "client authenticated"
-        );
-
+        info!(remote = %connection.remote_address(), width = artwork_size.0, height = artwork_size.1, "client authenticated");
         Ok(Self {
             connection,
             send,
-            lines,
+            receive,
             artwork_size,
             sync: Sync::default(),
         })
     }
 
-    async fn serve(mut self, players: &mut Players, config: &Config) -> Result<()> {
+    async fn serve(
+        mut self,
+        mut states: watch::Receiver<Option<Arc<Poll>>>,
+        commands: mpsc::Sender<CommandRequest>,
+    ) -> Result<()> {
+        let (artwork_requests, receiver) = watch::channel(None);
+        let mut artwork_worker = JoinSet::new();
+        artwork_worker.spawn(run_artwork(
+            self.connection.clone(),
+            receiver,
+            self.artwork_size,
+        ));
+        let initial = states.borrow_and_update().clone();
+        if let Some(poll) = initial {
+            self.send_state(&poll, &artwork_requests).await?;
+        }
         loop {
-            let events = players.take_events();
-            let now = Instant::now();
-            let poll_due = self.sync.poll_due(now, config.interval);
-            if self.sync.should_poll(events, poll_due) {
-                let poll = players.poll()?;
-                self.send_state(poll, events, now, poll_due).await?;
-            }
-            if !self.read_command(players).await? {
-                return Ok(());
+            tokio::select! {
+                changed = states.changed() => {
+                    changed.context("player worker stopped")?;
+                    let poll = states.borrow_and_update().clone();
+                    if let Some(poll) = poll {
+                        self.send_state(&poll, &artwork_requests).await?;
+                    }
+                },
+                command = self.receive.receive::<ClientCommand>() => {
+                    let command = match command {
+                        Ok(Some(command)) => command,
+                        Ok(None) => return Ok(()),
+                        Err(error) => {
+                            self.send_error("invalid or oversized command frame").await?;
+                            return Err(error.into());
+                        },
+                    };
+                    let (reply, response) = oneshot::channel();
+                    match commands.try_send(CommandRequest { command, reply }) {
+                        Ok(()) => {
+                            if let Err(message) = response.await.context("player worker stopped")? {
+                                self.send_error(&message).await?;
+                            }
+                        },
+                        Err(mpsc::error::TrySendError::Full(_)) => self.send_error("host control queue is full; try again").await?,
+                        Err(mpsc::error::TrySendError::Closed(_)) => bail!("player worker stopped"),
+                    }
+                },
             }
         }
     }
 
     async fn send_state(
         &mut self,
-        poll: Poll,
-        events: Events,
-        now: Instant,
-        poll_due: bool,
+        poll: &Poll,
+        artwork: &watch::Sender<Option<ArtworkRequest>>,
     ) -> Result<()> {
-        let Some(state) = self.sync.decide(poll.state, events, now, poll_due) else {
+        let Some(state) = self.sync.decide(&poll.state, Instant::now()) else {
             return Ok(());
         };
         self.send_frame(&ServerMessage::State(Box::new(state.clone())))
             .await?;
-
-        let art_key = art_key(&state);
-        if self.sync.artwork_changed(&art_key) {
-            let (width, height) = self.artwork_size;
-            send_artwork_later(&self.connection, art_key, poll.art_source, width, height);
+        let key = art_key(&state);
+        if self.sync.last_art != key {
+            self.sync.last_art = key.clone();
+            artwork.send_replace(Some(ArtworkRequest {
+                key,
+                source: poll.art_source.clone(),
+            }));
         }
         Ok(())
     }
 
-    /// Read one command if the client sent one. Returns false when it hung up.
-    async fn read_command(&mut self, players: &mut Players) -> Result<bool> {
-        let line = match timeout(COMMAND_POLL, self.lines.next_line()).await {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) | Ok(Err(_)) => return Ok(false),
-            Err(_) => return Ok(true),
-        };
-        let command: ClientCommand = match serde_json::from_str(&line) {
-            Ok(command) => command,
-            Err(error) => {
-                self.send_error(&error.to_string()).await?;
-                return Ok(true);
-            }
-        };
-        // A command that moves playback invalidates the position the client is drawing.
-        let sync_position = !matches!(
-            command,
-            ClientCommand::Volume { .. } | ClientCommand::Mute { .. }
-        );
-        match players.apply(&command) {
-            Ok(()) => self.sync.after_command(sync_position),
-            Err(error) => self.send_error(&error.to_string()).await?,
-        }
-        Ok(true)
-    }
-
     async fn send_error(&mut self, message: &str) -> Result<()> {
-        warn!(%message, "command rejected");
+        // A command error is not a connection failure; authenticated clients keep streaming.
         self.send_frame(&ServerMessage::Error {
             message: message.to_owned(),
         })
@@ -222,91 +304,54 @@ impl Client {
     }
 
     async fn send_frame(&mut self, message: &ServerMessage) -> Result<()> {
-        self.send
-            .write_all(serde_json::to_string(message)?.as_bytes())
-            .await?;
-        self.send.write_all(b"\n").await?;
-        self.send.flush().await?;
+        timeout(WRITE_TIMEOUT, write_json(&mut self.send, message))
+            .await
+            .context("client write timed out")??;
         Ok(())
     }
 }
 
-/// What to send, and when.
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.connection
+            .close(quinn::VarInt::from_u32(0), b"session ended");
+    }
+}
+
 #[derive(Default)]
 struct Sync {
     last_state: Option<StateSnapshot>,
     last_state_at: Option<Instant>,
     last_position_sync: Option<Instant>,
     last_art: String,
-    last_poll: Option<Instant>,
-    force_refresh: bool,
-    force_sync: bool,
 }
 
 impl Sync {
-    fn poll_due(&self, now: Instant, interval: Duration) -> bool {
-        self.last_poll
-            .is_none_or(|last| now.duration_since(last) >= interval)
-    }
-
-    fn should_poll(&mut self, events: Events, poll_due: bool) -> bool {
-        if events.changed || poll_due || self.force_refresh {
-            self.last_poll = Some(Instant::now());
-            return true;
-        }
-        false
-    }
-
-    fn after_command(&mut self, sync_position: bool) {
-        self.force_refresh = true;
-        self.force_sync |= sync_position;
-    }
-
-    fn artwork_changed(&mut self, key: &str) -> bool {
-        if self.last_art == key {
-            return false;
-        }
-        self.last_art = key.to_owned();
-        true
-    }
-
-    /// The state to send, or nothing when the client already has this one.
-    fn decide(
-        &mut self,
-        state: StateSnapshot,
-        events: Events,
-        now: Instant,
-        poll_due: bool,
-    ) -> Option<StateSnapshot> {
+    fn decide(&mut self, state: &StateSnapshot, now: Instant) -> Option<StateSnapshot> {
         let periodic_sync = self
             .last_position_sync
-            .is_none_or(|last| now.duration_since(last) >= POSITION_RESYNC);
+            .is_none_or(|at| now.duration_since(at) >= POSITION_RESYNC);
         let drifted = self
             .last_state
             .as_ref()
             .zip(self.last_state_at)
-            .is_some_and(|(previous, at)| drifted(previous, &state, at, now));
+            .is_some_and(|(previous, at)| drifted(previous, state, at, now));
         let changed = self
             .last_state
             .as_ref()
-            .is_none_or(|previous| without_position(previous) != without_position(&state));
+            .is_none_or(|previous| !previous.same_content(state));
         let sync_position = self.last_state.is_none()
-            || events.seeked
-            || self.force_sync
+            || state.position_sync
             || periodic_sync
             || drifted
             || self
                 .last_state
                 .as_ref()
-                .is_some_and(|previous| anchor_changed(previous, &state));
-
-        self.force_refresh = false;
-        self.force_sync = false;
-        if !changed && !sync_position && !poll_due {
+                .is_some_and(|previous| previous.position_context_changed(state));
+        if !changed && !sync_position {
             return None;
         }
-
-        let mut state = state;
+        let mut state = state.clone();
         state.position_sync = sync_position;
         self.last_state = Some(state.clone());
         self.last_state_at = Some(now);
@@ -318,55 +363,29 @@ impl Sync {
 }
 
 fn art_key(state: &StateSnapshot) -> String {
-    match state.player.as_ref() {
-        Some(player) => format!(
-            "{}:{}",
-            player.id,
-            player.art_url.as_deref().unwrap_or_default()
-        ),
-        None => String::new(),
-    }
-}
-
-/// Everything except the fields that move on their own, for deciding whether anything changed.
-fn without_position(state: &StateSnapshot) -> StateSnapshot {
-    let mut state = state.clone();
-    state.position_sync = false;
-    if let Some(player) = state.player.as_mut() {
-        player.position_us = None;
-    }
     state
+        .player
+        .as_ref()
+        .map(|player| {
+            format!(
+                "{}:{}",
+                player.id,
+                player.art_url.as_deref().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default()
 }
 
-/// A track change, or a player appearing or disappearing, means the client needs a fresh position.
-fn anchor_changed(previous: &StateSnapshot, current: &StateSnapshot) -> bool {
-    match (&previous.player, &current.player) {
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => true,
-        (Some(old), Some(new)) => {
-            old.id != new.id
-                || old.status != new.status
-                || old.title != new.title
-                || old.artist != new.artist
-                || old.track_id != new.track_id
-                || old.duration_us != new.duration_us
-                || old.position_us.is_some() != new.position_us.is_some()
-        }
-    }
-}
-
-/// A player reporting a position far from where local playback would have taken it — a seek we
-/// were not told about, so the client's progress bar has to be corrected.
 fn drifted(
     previous: &StateSnapshot,
     current: &StateSnapshot,
     previous_at: Instant,
     now: Instant,
 ) -> bool {
-    if anchor_changed(previous, current) {
+    if previous.position_context_changed(current) {
         return false;
     }
-    let (Some(old), Some(new)) = (previous.player.as_ref(), current.player.as_ref()) else {
+    let (Some(old), Some(new)) = (&previous.player, &current.player) else {
         return false;
     };
     if old.status != "Playing" {
@@ -379,20 +398,26 @@ fn drifted(
         .duration_since(previous_at)
         .as_micros()
         .min(i64::MAX as u128) as i64;
-    new_position.abs_diff(old_position.saturating_add(elapsed)) > POSITION_SLACK_US as u64
+    new_position.abs_diff(old_position.saturating_add(elapsed)) > POSITION_SLACK_US
 }
 
-/// Artwork is fetched off the async runtime and sent on its own stream, so a slow URL or a large
-/// cover never holds up the state the client is waiting for.
-fn send_artwork_later(
-    connection: &Connection,
+#[derive(Clone)]
+struct ArtworkRequest {
     key: String,
     source: Option<String>,
-    width: u32,
-    height: u32,
+}
+
+async fn run_artwork(
+    connection: Connection,
+    mut requests: watch::Receiver<Option<ArtworkRequest>>,
+    (width, height): (u32, u32),
 ) {
-    let connection = connection.clone();
-    tokio::spawn(async move {
+    while requests.changed().await.is_ok() {
+        let Some(request) = requests.borrow_and_update().clone() else {
+            continue;
+        };
+        let source = request.source;
+        // One fetch per client at a time; newer track requests replace queued obsolete work.
         let image = tokio::task::spawn_blocking(move || {
             source
                 .as_deref()
@@ -400,10 +425,22 @@ fn send_artwork_later(
         })
         .await
         .unwrap_or(None);
-        if let Err(error) = send_artwork(&connection, &key, image).await {
-            error!(%error, "artwork stream failed");
+        if requests.has_changed().unwrap_or(true) {
+            continue;
         }
-    });
+        match timeout(
+            WRITE_TIMEOUT,
+            send_artwork(&connection, &request.key, image),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => {
+                warn!("artwork stream failed or timed out");
+                return;
+            }
+        }
+    }
 }
 
 async fn send_artwork(connection: &Connection, key: &str, image: Option<Vec<u8>>) -> Result<()> {

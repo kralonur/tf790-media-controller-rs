@@ -4,8 +4,9 @@ use std::{
     thread,
 };
 
-use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode};
+use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tracing::warn;
 
 use crate::InputUpdate;
 
@@ -76,12 +77,12 @@ impl TouchReader {
             raw_y,
         } = self;
         let mut pressed = false;
+        let mut next_pressed = None;
+        let mut position_changed = false;
 
         loop {
-            let mut next_pressed = None;
-            let mut position_changed = false;
-            // Drain every report the device has ready, then report only the latest state so a
-            // busy render loop cannot replay a backlog of stale drag positions.
+            // Preserve press/release edges per SYN_REPORT, even when a whole tap arrives in
+            // one read. Redundant motion may be dropped; button transitions must never be.
             for event in device.fetch_events()? {
                 match event.event_type() {
                     EventType::ABSOLUTE if event.code() == AbsoluteAxisCode::ABS_X.0 => {
@@ -95,23 +96,34 @@ impl TouchReader {
                     EventType::KEY if event.code() == KeyCode::BTN_TOUCH.0 => {
                         next_pressed = Some(event.value() != 0);
                     }
+                    EventType::SYNCHRONIZATION
+                        if event.code() == SynchronizationCode::SYN_REPORT.0 =>
+                    {
+                        let state_changed = next_pressed.is_some_and(|value| value != pressed);
+                        if state_changed || (pressed && position_changed) {
+                            let input = InputUpdate::TouchFrame {
+                                x: map_axis(*raw_x, *x_range, *width),
+                                y: map_axis(*raw_y, *y_range, *height),
+                                pressed: next_pressed.filter(|value| *value != pressed),
+                            };
+                            if state_changed {
+                                if sender.blocking_send(input).is_err() {
+                                    return Ok(());
+                                }
+                            } else if matches!(
+                                sender.try_send(input),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(value) = next_pressed.take() {
+                            pressed = value;
+                        }
+                        position_changed = false;
+                    }
                     _ => {}
                 }
-            }
-
-            let state_changed = next_pressed.is_some_and(|value| value != pressed);
-            if state_changed || (pressed && position_changed) {
-                let input = InputUpdate::TouchFrame {
-                    x: map_axis(*raw_x, *x_range, *width),
-                    y: map_axis(*raw_y, *y_range, *height),
-                    pressed: next_pressed.filter(|value| *value != pressed),
-                };
-                if sender.blocking_send(input).is_err() {
-                    return Ok(());
-                }
-            }
-            if let Some(next_pressed) = next_pressed {
-                pressed = next_pressed;
             }
         }
     }
@@ -171,7 +183,13 @@ impl PowerButtonReader {
 
 pub fn start(width: u32, height: u32) -> io::Result<Receiver<InputUpdate>> {
     let mut touch_reader = TouchReader::open(width, height)?;
-    let mut power_button_reader = PowerButtonReader::open()?;
+    let power_button_reader = match PowerButtonReader::open() {
+        Ok(reader) => Some(reader),
+        Err(error) => {
+            warn!(%error, "power key unavailable; touchscreen control remains active");
+            None
+        }
+    };
     let (sender, receiver) = mpsc::channel(INPUT_EVENT_QUEUE_CAPACITY);
 
     let touch_sender = sender.clone();
@@ -186,18 +204,20 @@ pub fn start(width: u32, height: u32) -> io::Result<Receiver<InputUpdate>> {
             })?,
     );
 
-    let button_sender = sender.clone();
-    let button_error_sender = sender.clone();
-    drop(
-        thread::Builder::new()
-            .name("tf790-power-button".to_owned())
-            .spawn(move || {
-                if let Err(error) = power_button_reader.read_events(button_sender) {
-                    let _ =
-                        button_error_sender.blocking_send(InputUpdate::Error(error.to_string()));
-                }
-            })?,
-    );
+    if let Some(mut power_button_reader) = power_button_reader {
+        let button_sender = sender.clone();
+        let button_error_sender = sender.clone();
+        drop(
+            thread::Builder::new()
+                .name("tf790-power-button".to_owned())
+                .spawn(move || {
+                    if let Err(error) = power_button_reader.read_events(button_sender) {
+                        let _ = button_error_sender
+                            .blocking_send(InputUpdate::Error(error.to_string()));
+                    }
+                })?,
+        );
+    }
 
     Ok(receiver)
 }

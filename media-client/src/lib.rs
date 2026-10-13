@@ -2,11 +2,15 @@ use std::{
     env::VarError,
     error::Error,
     io::{Error as IoError, ErrorKind},
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
+    time::Duration,
 };
 
-use media_protocol::{ArtworkHeader, AuthRequest, ClientCommand, ServerMessage};
+use media_protocol::{
+    ArtworkHeader, AuthRequest, ClientCommand, ServerMessage,
+    framing::{ALPN_PROTOCOL, JsonReader, MAX_ARTWORK_BYTES, MAX_ARTWORK_HEADER_BYTES, write_json},
+};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use rustls::{
     CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -14,8 +18,7 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncReadExt, BufReader};
 
 mod session;
 
@@ -23,8 +26,9 @@ pub use session::{MediaSession, SessionEvent};
 
 pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 
-// The media server negotiates this application protocol over TLS.
-const ALPN_PROTOCOL: &[u8] = b"tf790-media/2";
+// Detect broken links within fifteen seconds; keep quiet, healthy sessions alive every five.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 // Port zero asks the operating system to allocate an ephemeral local UDP port.
 const CLIENT_BIND_PORT: u16 = 0;
 const HOST_ENV: &str = "TF790_HOST";
@@ -33,10 +37,6 @@ const CERTIFICATE_SHA256_ENV: &str = "TF790_QUIC_CERT_SHA256";
 const LEGACY_HOST_ENV: &str = "MEDIA_HOST";
 const LEGACY_TOKEN_ENV: &str = "MEDIA_TOKEN";
 const LEGACY_CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
-// Bound the newline-delimited JSON artwork metadata record to four kibibytes.
-const MAX_ARTWORK_HEADER_BYTES: usize = 4096;
-// Match the media protocol's maximum artwork payload size of 2,000,000 bytes.
-const MAX_ARTWORK_BYTES: usize = 2_000_000;
 
 #[derive(Clone)]
 pub struct ConnectionConfig {
@@ -103,7 +103,7 @@ pub struct ArtworkReceiver {
 }
 
 pub struct MediaClient {
-    receive: Lines<BufReader<RecvStream>>,
+    receive: JsonReader<RecvStream>,
     send: SendStream,
     connection: Connection,
     _endpoint: Endpoint,
@@ -112,7 +112,12 @@ pub struct MediaClient {
 impl MediaClient {
     pub async fn connect(config: ConnectionConfig) -> ClientResult<Self> {
         let tls_config = pinned_client_config(config.certificate_sha256)?;
-        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), CLIENT_BIND_PORT);
+        let local_ip = if config.remote_addr.is_ipv6() {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        let local_addr = SocketAddr::new(local_ip, CLIENT_BIND_PORT);
         let mut endpoint = Endpoint::client(local_addr)?;
         endpoint.set_default_client_config(tls_config);
 
@@ -121,10 +126,10 @@ impl MediaClient {
             .await?;
         let (mut send, receive) = connection.open_bi().await?;
         let auth = AuthRequest::new(config.token, config.artwork_width, config.artwork_height);
-        write_json_line(&mut send, &auth).await?;
+        write_json(&mut send, &auth).await?;
 
         Ok(Self {
-            receive: BufReader::new(receive).lines(),
+            receive: JsonReader::new(receive),
             send,
             connection,
             _endpoint: endpoint,
@@ -132,20 +137,25 @@ impl MediaClient {
     }
 
     pub async fn send_command(&mut self, command: &ClientCommand) -> ClientResult<()> {
-        write_json_line(&mut self.send, command).await
+        write_json(&mut self.send, command).await?;
+        Ok(())
     }
 
     pub async fn receive_message(&mut self) -> ClientResult<Option<ServerMessage>> {
-        match self.receive.next_line().await? {
-            Some(line) => Ok(Some(serde_json::from_str(&line)?)),
-            None => Ok(None),
-        }
+        Ok(self.receive.receive().await?)
     }
 
     pub fn artwork_receiver(&self) -> ArtworkReceiver {
         ArtworkReceiver {
             connection: self.connection.clone(),
         }
+    }
+}
+
+impl Drop for MediaClient {
+    fn drop(&mut self) {
+        self.connection
+            .close(quinn::VarInt::from_u32(0), b"client closed");
     }
 }
 
@@ -270,13 +280,6 @@ fn parse_fingerprint(value: &str) -> ClientResult<[u8; 32]> {
     Ok(fingerprint)
 }
 
-async fn write_json_line<T: Serialize>(stream: &mut SendStream, value: &T) -> ClientResult<()> {
-    let mut frame = serde_json::to_vec(value)?;
-    frame.push(b'\n');
-    stream.write_all(&frame).await?;
-    Ok(())
-}
-
 fn pinned_client_config(fingerprint: [u8; 32]) -> ClientResult<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedCertVerifier {
@@ -291,7 +294,12 @@ fn pinned_client_config(fingerprint: [u8; 32]) -> ClientResult<ClientConfig> {
     tls_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
 
     let crypto_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?;
-    Ok(ClientConfig::new(Arc::new(crypto_config)))
+    let mut config = ClientConfig::new(Arc::new(crypto_config));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
+    transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 #[derive(Debug)]

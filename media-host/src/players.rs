@@ -1,362 +1,420 @@
-//! Player state and control, over MPRIS on the session D-Bus.
-//!
-//! Everything a client shows, and everything it can do, comes from here: the players are ordinary
-//! MPRIS services, and the volume is PipeWire's default sink.
+//! Asynchronous MPRIS state and control, with PipeWire default-sink volume.
 
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    process::Command,
-    sync::mpsc::{self, Receiver, Sender},
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
 use media_protocol::{ClientCommand, PlayerSnapshot, StateSnapshot};
+use tokio::{
+    process::Command,
+    sync::Notify,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use tracing::warn;
 use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator, Proxy},
-    message::Type,
+    Connection, MatchRule, MessageStream, Proxy, message::Type, proxy::CacheProperties,
     zvariant::OwnedValue,
 };
 
-// The MPRIS object every player exposes, per the MPRIS specification.
+// Object, interface and bus-name prefix defined by MPRIS 2.
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
-// Player names are bus names under this prefix; the suffix is the player's own.
 const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
-// PipeWire's placeholder for "whatever the user is listening on" — `wpctl` resolves it.
+// PipeWire's symbolic default audio sink, resolved by wpctl.
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
+// A hung player or volume helper must not hold the control worker indefinitely.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+// Missing PipeWire is retried slowly while MPRIS playback remains usable.
+const VOLUME_RETRY: Duration = Duration::from_secs(5);
+// Coalesced signal flags; no unbounded queue of redundant D-Bus notifications.
+const PROPERTIES_CHANGED: u8 = 1;
+const SEEKED: u8 = 2;
+const NAMES_CHANGED: u8 = 4;
+// zbus bounds each signal stream to 32 pending messages before applying backpressure.
+const SIGNAL_QUEUE_CAPACITY: usize = 32;
 
-/// How the player to show is decided.
+#[derive(Default)]
 enum Policy {
-    /// Follow the music: whichever player is playing, so a client sees what you can hear.
+    #[default]
     Follow,
-    /// A client picked a player by hand; keep it until it goes away.
     Chosen(String),
+}
+
+#[derive(Default)]
+struct BusEvents {
+    flags: AtomicU8,
+    wake: Notify,
 }
 
 pub struct Players {
     bus: Connection,
-    events: Receiver<BusEvent>,
+    events: Arc<BusEvents>,
+    _watchers: JoinSet<()>,
     policy: Policy,
-    /// The player the client was last told about, so a command can be checked against it.
     current: Option<String>,
+    names: Option<Vec<String>>,
+    volume: u32,
+    muted: bool,
+    volume_available: bool,
+    volume_retry_at: Option<Instant>,
 }
 
-/// One poll of the session: what to send, plus the artwork source, which is host-side detail.
 pub struct Poll {
     pub state: StateSnapshot,
     pub art_source: Option<String>,
 }
 
-/// What the bus told us since the last poll.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Events {
-    pub changed: bool,
     pub seeked: bool,
 }
 
-#[derive(Clone, Copy)]
-enum BusEvent {
-    PropertiesChanged,
-    Seeked,
-}
-
 impl Players {
-    pub fn new() -> Result<Self> {
-        let bus = Connection::session().context("cannot connect to the session bus")?;
-        let (sender, events) = mpsc::channel();
-        watch(
-            bus.clone(),
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            BusEvent::PropertiesChanged,
-            sender.clone(),
-        )?;
-        watch(
-            bus.clone(),
-            PLAYER_INTERFACE,
-            "Seeked",
-            BusEvent::Seeked,
-            sender,
-        )?;
+    pub async fn new() -> Result<Self> {
+        let bus = zbus::connection::Builder::session()?
+            .method_timeout(CONTROL_TIMEOUT)
+            .build()
+            .await
+            .context("cannot connect to the session bus")?;
+        let events = Arc::new(BusEvents::default());
+        let mut watchers = JoinSet::new();
+        for (interface, member, path, flag) in [
+            (
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                PLAYER_PATH,
+                PROPERTIES_CHANGED,
+            ),
+            (PLAYER_INTERFACE, "Seeked", PLAYER_PATH, SEEKED),
+            (
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                NAMES_CHANGED,
+            ),
+        ] {
+            let rule = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .interface(interface)?
+                .member(member)?
+                .path(path)?
+                .build();
+            let mut messages =
+                MessageStream::for_match_rule(rule, &bus, Some(SIGNAL_QUEUE_CAPACITY)).await?;
+            let events = Arc::clone(&events);
+            watchers.spawn(async move {
+                while let Some(Ok(message)) = messages.next().await {
+                    if flag == NAMES_CHANGED {
+                        let Ok((name, _, _)) =
+                            message.body().deserialize::<(String, String, String)>()
+                        else {
+                            continue;
+                        };
+                        if !name.starts_with(PLAYER_PREFIX) {
+                            continue;
+                        }
+                    } else if flag == PROPERTIES_CHANGED {
+                        let Ok((interface, _, _)) =
+                            message
+                                .body()
+                                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>(
+                                )
+                        else {
+                            continue;
+                        };
+                        if interface != PLAYER_INTERFACE {
+                            continue;
+                        }
+                    }
+                    events.flags.fetch_or(flag, Ordering::Relaxed);
+                    events.wake.notify_one();
+                }
+            });
+        }
         Ok(Self {
             bus,
             events,
+            _watchers: watchers,
             policy: Policy::Follow,
             current: None,
+            names: None,
+            volume: 0,
+            muted: false,
+            volume_available: false,
+            volume_retry_at: None,
         })
     }
 
-    /// A seek or a property change is worth reacting to before the next poll, so a client does
-    /// not sit on a stale position bar.
-    pub fn take_events(&self) -> Events {
-        let mut events = Events {
-            changed: false,
-            seeked: false,
-        };
-        while let Ok(event) = self.events.try_recv() {
-            events.changed = true;
-            events.seeked |= matches!(event, BusEvent::Seeked);
+    pub async fn changed(&self) {
+        self.events.wake.notified().await;
+    }
+
+    pub fn take_events(&mut self) -> Events {
+        let flags = self.events.flags.swap(0, Ordering::Relaxed);
+        if flags & NAMES_CHANGED != 0 {
+            self.names = None;
         }
-        events
+        Events {
+            seeked: flags & SEEKED != 0,
+        }
     }
 
-    pub fn poll(&mut self) -> Result<Poll> {
-        let available = self.available()?;
-        self.current = self.resolve(&available);
-
-        let Some(name) = self.current.clone() else {
-            return Ok(Poll {
-                state: self.state(None, available)?,
-                art_source: None,
-            });
-        };
-        let proxy = player(&self.bus, &name)?;
-        let metadata: HashMap<String, OwnedValue> =
-            proxy.get_property("Metadata").unwrap_or_default();
-        let artists = metadata
-            .get("xesam:artist")
-            .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
-            .unwrap_or_default();
-        let art_source = string(&metadata, "mpris:artUrl");
-
-        let snapshot = PlayerSnapshot {
-            id: name.clone(),
-            status: proxy
-                .get_property::<String>("PlaybackStatus")
-                .unwrap_or_default(),
-            title: string(&metadata, "xesam:title").unwrap_or_default(),
-            artist: artists.join(", "),
-            album: string(&metadata, "xesam:album").filter(|album| !album.is_empty()),
-            // The client is told a stable key rather than the source URL: a player may hand out a
-            // one-shot URL for the same cover, and re-sending the image for it would be wasteful.
-            art_url: art_source.as_ref().map(|source| {
-                let mut hash = DefaultHasher::new();
-                source.hash(&mut hash);
-                format!("{:016x}", hash.finish())
-            }),
-            track_id: metadata
-                .get("mpris:trackid")
-                .and_then(|value| {
-                    zbus::zvariant::OwnedObjectPath::try_from(value.try_clone().ok()?).ok()
-                })
-                .map(|path| path.to_string()),
-            duration_us: number(&metadata, "mpris:length"),
-            position_us: proxy.get_property::<i64>("Position").ok(),
-            can_seek: proxy.get_property::<bool>("CanSeek").unwrap_or(false),
-            can_next: proxy.get_property::<bool>("CanGoNext").unwrap_or(false),
-            can_previous: proxy.get_property::<bool>("CanGoPrevious").unwrap_or(false),
-        };
-
-        let state = self.state(Some(snapshot), available)?;
-        Ok(Poll { state, art_source })
-    }
-
-    pub fn apply(&mut self, command: &ClientCommand) -> Result<()> {
-        match command {
-            ClientCommand::Select { id } => self.choose(id),
-            ClientCommand::Volume { percent } => set_volume(*percent),
-            ClientCommand::Mute { muted } => set_mute(*muted),
-            ClientCommand::Previous { player_id } => {
-                let proxy = self.player_for(player_id)?;
-                if !proxy.get_property::<bool>("CanGoPrevious")? {
-                    bail!("this player cannot go back");
+    pub async fn poll(&mut self) -> Result<Poll> {
+        let available = self.available().await?;
+        if matches!(&self.policy, Policy::Chosen(name) if !available.contains(name)) {
+            self.policy = Policy::Follow;
+        }
+        let mut chosen = None;
+        for name in &available {
+            if matches!(&self.policy, Policy::Chosen(id) if id != name) {
+                continue;
+            }
+            // GetAll reads a player's metadata, position and capabilities in one round trip.
+            // In particular, Position is never cached: MPRIS does not signal ordinary progress.
+            let properties = zbus::fdo::PropertiesProxy::new(&self.bus, name.as_str(), PLAYER_PATH)
+                .await?
+                .get_all(PLAYER_INTERFACE.try_into()?)
+                .await;
+            let mut properties = match properties {
+                Ok(properties) => properties,
+                Err(error) => {
+                    self.names = None;
+                    warn!(%error, "player is unavailable");
+                    continue;
                 }
-                proxy.call::<_, _, ()>("Previous", &())?;
-                Ok(())
+            };
+            let metadata = properties
+                .remove("Metadata")
+                .and_then(|value| HashMap::<String, OwnedValue>::try_from(value).ok())
+                .unwrap_or_default();
+            let artists = metadata
+                .get("xesam:artist")
+                .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
+                .unwrap_or_default();
+            let art_source = string(&metadata, "mpris:artUrl");
+            let snapshot = PlayerSnapshot {
+                id: name.clone(),
+                status: string(&properties, "PlaybackStatus").unwrap_or_default(),
+                title: string(&metadata, "xesam:title").unwrap_or_default(),
+                artist: artists.join(", "),
+                album: string(&metadata, "xesam:album").filter(|album| !album.is_empty()),
+                art_url: art_source.as_ref().map(|source| {
+                    let mut hash = DefaultHasher::new();
+                    source.hash(&mut hash);
+                    format!("{:016x}", hash.finish())
+                }),
+                track_id: metadata
+                    .get("mpris:trackid")
+                    .and_then(|value| {
+                        zbus::zvariant::OwnedObjectPath::try_from(value.try_clone().ok()?).ok()
+                    })
+                    .map(|path| path.to_string()),
+                duration_us: number(&metadata, "mpris:length"),
+                position_us: number(&properties, "Position"),
+                can_seek: boolean(&properties, "CanSeek"),
+                can_next: boolean(&properties, "CanGoNext"),
+                can_previous: boolean(&properties, "CanGoPrevious"),
+            };
+            let playing = snapshot.status == "Playing";
+            if chosen.is_none() || playing {
+                chosen = Some((snapshot, art_source));
+            }
+            if playing || matches!(self.policy, Policy::Chosen(_)) {
+                break;
+            }
+        }
+        let (player, art_source) = match chosen {
+            Some((player, art)) => (Some(player), art),
+            None => (None, None),
+        };
+        self.current = player.as_ref().map(|player| player.id.clone());
+        self.refresh_volume().await;
+        Ok(Poll {
+            state: StateSnapshot {
+                player,
+                players: available,
+                volume: self.volume,
+                muted: self.muted,
+                volume_available: self.volume_available,
+                position_sync: false,
+            },
+            art_source,
+        })
+    }
+
+    pub async fn apply(&mut self, command: &ClientCommand) -> Result<()> {
+        match command {
+            ClientCommand::Select { id } => {
+                if !self.available().await?.iter().any(|name| name == id) {
+                    bail!("that player is not running");
+                }
+                self.policy = Policy::Chosen(id.to_owned());
+            }
+            ClientCommand::Volume { percent } => {
+                if *percent > 100 {
+                    bail!("volume must be between 0 and 100");
+                }
+                run_wpctl(&["set-volume", DEFAULT_SINK, &format!("{percent}%")]).await?;
+                self.volume_retry_at = None;
+            }
+            ClientCommand::Mute { muted } => {
+                run_wpctl(&["set-mute", DEFAULT_SINK, if *muted { "1" } else { "0" }]).await?;
+                self.volume_retry_at = None;
+            }
+            ClientCommand::Previous { player_id } | ClientCommand::Next { player_id } => {
+                let proxy = self.player_for(player_id).await?;
+                let (capability, method) = if matches!(command, ClientCommand::Previous { .. }) {
+                    ("CanGoPrevious", "Previous")
+                } else {
+                    ("CanGoNext", "Next")
+                };
+                if !proxy.get_property::<bool>(capability).await? {
+                    bail!("this player cannot skip in that direction");
+                }
+                proxy.call::<_, _, ()>(method, &()).await?;
             }
             ClientCommand::PlayPause { player_id } => {
-                let proxy = self.player_for(player_id)?;
-                let method = match proxy.get_property::<String>("PlaybackStatus")?.as_str() {
-                    "Playing" => "Pause",
-                    _ => "Play",
+                let proxy = self.player_for(player_id).await?;
+                let method = if proxy.get_property::<String>("PlaybackStatus").await? == "Playing" {
+                    "Pause"
+                } else {
+                    "Play"
                 };
-                proxy.call::<_, _, ()>(method, &())?;
-                Ok(())
-            }
-            ClientCommand::Next { player_id } => {
-                let proxy = self.player_for(player_id)?;
-                if !proxy.get_property::<bool>("CanGoNext")? {
-                    bail!("this player cannot skip forward");
-                }
-                proxy.call::<_, _, ()>("Next", &())?;
-                Ok(())
+                proxy.call::<_, _, ()>(method, &()).await?;
             }
             ClientCommand::Seek {
                 player_id,
                 track_id,
                 position_us,
-            } => self.seek(player_id, track_id, *position_us),
+            } => {
+                if *position_us < 0 {
+                    bail!("position cannot be negative");
+                }
+                let proxy = self.player_for(player_id).await?;
+                if !proxy.get_property::<bool>("CanSeek").await? {
+                    bail!("this player cannot seek");
+                }
+                let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata").await?;
+                let track: zbus::zvariant::OwnedObjectPath = metadata
+                    .get("mpris:trackid")
+                    .context("player has no track id")?
+                    .try_clone()?
+                    .try_into()?;
+                if track_id != track.as_str() {
+                    bail!("the track changed; refresh the state");
+                }
+                proxy
+                    .call::<_, _, ()>("SetPosition", &(track, position_us))
+                    .await?;
+            }
         }
-    }
-
-    fn seek(&self, player_id: &str, track_id: &str, position_us: i64) -> Result<()> {
-        if position_us < 0 {
-            bail!("position cannot be negative");
-        }
-        let proxy = self.player_for(player_id)?;
-        if !proxy.get_property::<bool>("CanSeek")? {
-            bail!("this player cannot seek");
-        }
-        let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata")?;
-        let track = metadata
-            .get("mpris:trackid")
-            .context("player has no track id")?;
-        let track: zbus::zvariant::OwnedObjectPath = track.try_clone()?.try_into()?;
-        if track_id != track.as_str() {
-            // The client is working from a track that has already ended; the next state it gets
-            // will carry the new one.
-            bail!("the track changed; refresh the state");
-        }
-        proxy.call::<_, _, ()>("SetPosition", &(track, position_us))?;
         Ok(())
     }
 
-    /// Resolve the player a command is acting on, and refuse if it is not the one the client saw.
-    fn player_for(&self, player_id: &str) -> Result<Proxy<'_>> {
+    async fn player_for<'a>(&'a self, player_id: &'a str) -> Result<Proxy<'a>> {
         let current = self.current.as_deref().context("no player is selected")?;
         if current != player_id {
             bail!("the player changed; refresh the state");
         }
-        player(&self.bus, current)
+        Ok(zbus::proxy::Builder::new(&self.bus)
+            .destination(current)?
+            .path(PLAYER_PATH)?
+            .interface(PLAYER_INTERFACE)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?)
     }
 
-    /// Which player a client should be shown, given what is running right now.
-    fn resolve(&mut self, available: &[String]) -> Option<String> {
-        match &self.policy {
-            Policy::Chosen(name) if available.iter().any(|candidate| candidate == name) => {
-                Some(name.clone())
-            }
-            Policy::Chosen(_) => {
-                self.policy = Policy::Follow;
-                self.resolve(available)
-            }
-            Policy::Follow => available
-                .iter()
-                .find(|name| {
-                    playback_status(&self.bus, name).is_some_and(|status| status == "Playing")
-                })
-                .or_else(|| available.first())
-                .cloned(),
+    async fn available(&mut self) -> Result<Vec<String>> {
+        if let Some(names) = &self.names {
+            return Ok(names.clone());
         }
-    }
-
-    fn choose(&mut self, id: &str) -> Result<()> {
-        if !self.available()?.iter().any(|name| name == id) {
-            bail!("that player is not running");
-        }
-        self.policy = Policy::Chosen(id.to_owned());
-        Ok(())
-    }
-
-    fn available(&self) -> Result<Vec<String>> {
-        let proxy = Proxy::new(
-            &self.bus,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )?;
-        let names: Vec<String> = proxy.call("ListNames", &())?;
-        let mut players: Vec<String> = names
+        let names = zbus::fdo::DBusProxy::new(&self.bus)
+            .await?
+            .list_names()
+            .await?;
+        let mut names: Vec<String> = names
             .into_iter()
+            .map(|name| name.to_string())
             .filter(|name| name.starts_with(PLAYER_PREFIX))
             .collect();
-        players.sort();
-        Ok(players)
+        names.sort();
+        self.names = Some(names.clone());
+        Ok(names)
     }
 
-    /// The state a client receives, with the volume of the default sink and the list of players
-    /// it can switch to.
-    fn state(&self, player: Option<PlayerSnapshot>, players: Vec<String>) -> Result<StateSnapshot> {
-        let output = Command::new("wpctl")
-            .args(["get-volume", DEFAULT_SINK])
-            .output()
-            .context("cannot run wpctl; volume control needs PipeWire")?;
-        if !output.status.success() {
-            bail!("wpctl get-volume failed; volume control needs PipeWire");
+    async fn refresh_volume(&mut self) {
+        if self.volume_retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
         }
-        let text = String::from_utf8(output.stdout)?;
-        let level = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|number| number.parse::<f32>().ok())
-            .unwrap_or(0.0);
-
-        Ok(StateSnapshot {
-            player,
-            players,
-            volume: (level * 100.0).round() as u32,
-            muted: text.contains("MUTED"),
-            position_sync: false,
-        })
-    }
-}
-
-fn set_volume(percent: u32) -> Result<()> {
-    if percent > 100 {
-        bail!("volume must be between 0 and 100");
-    }
-    run_wpctl(&["set-volume", DEFAULT_SINK, &format!("{percent}%")])
-}
-
-fn set_mute(muted: bool) -> Result<()> {
-    run_wpctl(&["set-mute", DEFAULT_SINK, if muted { "1" } else { "0" }])
-}
-
-fn run_wpctl(args: &[&str]) -> Result<()> {
-    let status = Command::new("wpctl")
-        .args(args)
-        .status()
-        .context("cannot run wpctl; volume control needs PipeWire")?;
-    if !status.success() {
-        bail!("wpctl {} failed", args.first().unwrap_or(&""));
-    }
-    Ok(())
-}
-
-fn watch(
-    bus: Connection,
-    interface: &'static str,
-    member: &'static str,
-    event: BusEvent,
-    events: Sender<BusEvent>,
-) -> Result<()> {
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .interface(interface)?
-        .member(member)?
-        .path(PLAYER_PATH)?
-        .build();
-    let mut messages = MessageIterator::for_match_rule(rule, &bus, Some(32))?;
-    thread::spawn(move || {
-        for message in messages.by_ref() {
-            if message.is_err() || events.send(event).is_err() {
-                break;
+        match run_wpctl(&["get-volume", DEFAULT_SINK])
+            .await
+            .and_then(|text| {
+                let level = text
+                    .split_whitespace()
+                    .nth(1)
+                    .context("wpctl returned no volume")?
+                    .parse::<f32>()?;
+                if !level.is_finite() || level < 0.0 {
+                    bail!("wpctl returned an invalid volume");
+                }
+                Ok(((level * 100.0).round() as u32, text.contains("MUTED")))
+            }) {
+            Ok((percent, muted)) => {
+                self.volume = percent;
+                self.muted = muted;
+                self.volume_available = true;
+                self.volume_retry_at = None;
+            }
+            Err(error) => {
+                if self.volume_retry_at.is_none() {
+                    warn!(%error, "host volume unavailable; playback control remains active");
+                }
+                self.volume_available = false;
+                self.volume_retry_at = Some(Instant::now() + VOLUME_RETRY);
             }
         }
-    });
-    Ok(())
+    }
 }
 
-fn player<'a>(bus: &'a Connection, name: &'a str) -> Result<Proxy<'a>> {
-    Ok(Proxy::new(bus, name, PLAYER_PATH, PLAYER_INTERFACE)?)
-}
-
-fn playback_status(bus: &Connection, name: &str) -> Option<String> {
-    player(bus, name)
-        .ok()?
-        .get_property::<String>("PlaybackStatus")
-        .ok()
+async fn run_wpctl(args: &[&str]) -> Result<String> {
+    let output = timeout(
+        CONTROL_TIMEOUT,
+        Command::new("wpctl").args(args).kill_on_drop(true).output(),
+    )
+    .await
+    .context("wpctl timed out")?
+    .context("cannot run wpctl; volume control needs PipeWire")?;
+    if !output.status.success() {
+        bail!(
+            "wpctl {} failed; check the default PipeWire sink",
+            args.first().unwrap_or(&"")
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 fn string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
     map.get(key)
-        .and_then(|value| String::try_from(value.try_clone().ok()?).ok())
+        .and_then(|value| <&str>::try_from(value).ok())
+        .map(str::to_owned)
 }
 
 fn number(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
+    map.get(key).and_then(|value| i64::try_from(value).ok())
+}
+
+fn boolean(map: &HashMap<String, OwnedValue>, key: &str) -> bool {
     map.get(key)
-        .and_then(|value| i64::try_from(value.try_clone().ok()?).ok())
+        .and_then(|value| bool::try_from(value).ok())
+        .unwrap_or(false)
 }

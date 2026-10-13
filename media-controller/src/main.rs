@@ -20,8 +20,8 @@ use iced_runtime::{
 };
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_controller::app::{
-    ARTWORK_SIZE, App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen,
-    TransportMode, draw, input_damage, message_damage,
+    App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen, TransportMode, draw,
+    input_damage, message_damage,
 };
 use media_protocol::{PlayerSnapshot, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -38,6 +38,9 @@ const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
 // Keep playback-position redraws at or below ten updates per second.
 const MIN_POSITION_INTERVAL_MS: u64 = 100;
 const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
+// Tokio stdin reads cannot be cancelled; allow 100 ms for runtime teardown instead of
+// letting an open terminal block SIGTERM after the application's hardware cleanup.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 enum InputUpdate {
     TouchFrame {
@@ -50,7 +53,7 @@ enum InputUpdate {
 }
 
 struct ConnectionEndpoints {
-    initial: ConnectionConfig,
+    initial: Option<ConnectionConfig>,
     usb: Option<ConnectionConfig>,
     wifi: Option<ConnectionConfig>,
     selected: TransportMode,
@@ -110,7 +113,7 @@ impl ConnectionEndpoints {
             .transpose()?;
 
         Ok(Self {
-            initial,
+            initial: Some(initial),
             usb,
             wifi,
             selected,
@@ -212,7 +215,7 @@ impl RenderTarget {
                 let cache = std::mem::replace(&mut target.cache, user_interface::Cache::new());
                 let mut ui = user_interface::UserInterface::build(
                     app.view(),
-                    app.screen().size(),
+                    app.geometry().logical_size(),
                     cache,
                     &mut target.renderer,
                 );
@@ -237,6 +240,9 @@ impl RenderTarget {
         cursor: mouse::Cursor,
         damage: DamageSet,
     ) -> Result<(), IoError> {
+        if damage.is_empty() || self.screen_is_off() {
+            return Ok(());
+        }
         match self {
             Self::Ppm(path) => {
                 preview::write_ppm(app, path).map_err(|error| IoError::other(error.to_string()))
@@ -268,11 +274,26 @@ impl RenderTarget {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
         return Err(USAGE.into());
     };
 
+    if matches!(command.to_str(), Some("--help" | "-h")) {
+        use std::io::Write;
+        writeln!(
+            std::io::stdout().lock(),
+            "{USAGE}\n\n{CONTROL_HELP}\nConfiguration: docs/configuration.md"
+        )?;
+        return Ok(());
+    }
     media_controller::app::load_fonts()?;
 
     match command.to_str() {
@@ -310,7 +331,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         PathBuf::from(&cover).display()
                     ))
                 })?;
-                app.apply_artwork("preview", Some(&bytes));
+                if let Some(key) = app.expected_artwork_key() {
+                    app.apply_artwork(&key, Some(&bytes));
+                }
             }
             match mode.as_str() {
                 "offline" => {
@@ -371,10 +394,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(USAGE.into());
             }
             let panel = fbdev::Panel::open()?;
-            // Touch arrives in panel pixels; the layout is authored in canvas units.
-            let input_events =
-                input::start(Screen::CANVAS_WIDTH as u32, Screen::CANVAS_HEIGHT as u32)?;
             let panel_geometry = panel.geometry();
+            // Map the entire panel to logical space, including any letterbox margins.
+            let logical = panel_geometry.logical_size();
+            let input_events = input::start(logical.width as u32, logical.height as u32)?;
             render_connected_state(
                 RenderTarget::Framebuffer(Box::new(FramebufferTarget {
                     panel,
@@ -401,6 +424,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
             players: Vec::new(),
             volume: DEMO_VOLUME_PERCENT,
             muted: false,
+            volume_available: true,
             position_sync: false,
         }),
         "playing" => Ok(StateSnapshot {
@@ -421,6 +445,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
             players: vec!["example.player".to_owned()],
             volume: DEMO_VOLUME_PERCENT,
             muted: false,
+            volume_available: true,
             position_sync: false,
         }),
         _ => Err(IoError::new(ErrorKind::InvalidInput, USAGE)),
@@ -434,8 +459,26 @@ fn render_connected_state(
 ) -> Result<(), Box<dyn Error>> {
     let geometry = target.geometry();
     // Request artwork at the size the panel will actually show it.
-    let artwork_size = (ARTWORK_SIZE as f32 * geometry.scale).round().max(1.0) as u32;
-    let endpoints = ConnectionEndpoints::from_env(artwork_size, artwork_size)?;
+    let artwork_size = geometry.artwork_size();
+    let (endpoints, configuration_error) = match ConnectionEndpoints::from_env(
+        artwork_size,
+        artwork_size,
+    ) {
+        Ok(endpoints) => (endpoints, None),
+        Err(error) if watch_updates => {
+            tracing::warn!(%error, "connection configuration is invalid; local display controls remain active");
+            (
+                ConnectionEndpoints {
+                    initial: None,
+                    usb: None,
+                    wifi: None,
+                    selected: TransportMode::Wifi,
+                },
+                Some(error.to_string()),
+            )
+        }
+        Err(error) => return Err(error.into()),
+    };
     let interval = position_interval()?;
     let geometry = target.geometry();
     let mut initial_app = App::new(
@@ -447,10 +490,11 @@ fn render_connected_state(
     );
     initial_app.apply_state(fixture_snapshot("empty")?);
     initial_app.set_connected(false);
+    initial_app.set_error(configuration_error);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime
+    let result = runtime
         .block_on(render_connection(
             endpoints,
             target,
@@ -459,7 +503,9 @@ fn render_connected_state(
             initial_app,
             interval,
         ))
-        .map_err(IoError::other)?;
+        .map_err(IoError::other);
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result?;
     Ok(())
 }
 
@@ -471,7 +517,7 @@ async fn render_connection(
     initial_app: App,
     position_interval: Duration,
 ) -> ClientResult<()> {
-    let mut session = MediaSession::spawn(endpoints.initial.clone());
+    let mut session = endpoints.initial.clone().map(MediaSession::spawn);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = Some(initial_app);
@@ -499,7 +545,12 @@ async fn render_connection(
                 result?;
                 return Ok(());
             }
-            event = session.receive() => match event {
+            event = async {
+                match session.as_mut() {
+                    Some(session) => session.receive().await,
+                    None => std::future::pending().await,
+                }
+            } => match event {
                 Some(SessionEvent::Connecting) => {
                     if let Some(app) = current_app.as_mut() {
                         let damage = app.set_connected(false);
@@ -551,7 +602,16 @@ async fn render_connection(
                         }
                     }
                 }
+                Some(SessionEvent::Error(error)) => {
+                    if let Some(app) = current_app.as_mut() {
+                        let damage = app.set_error(Some(error));
+                        target.render(app, cursor, damage)?;
+                    }
+                }
                 Some(SessionEvent::Disconnected(reason)) => {
+                    if !watch_updates {
+                        return Err(IoError::other(reason.unwrap_or_else(|| "host disconnected before sending a state".to_owned())).into());
+                    }
                     if let Some(app) = current_app.as_mut() {
                         let mut damage = app.set_connected(false);
                         damage.merge(app.set_error(reason));
@@ -624,22 +684,28 @@ async fn render_connection(
                                 }
                                 if let Message::BrightnessChanged(percent) = message {
                                     if app.brightness_available() {
-                                        app.set_brightness(percent);
-                                        target.set_brightness_percent(percent)?;
+                                        match target.set_brightness_percent(percent) {
+                                            Ok(()) => app.set_brightness(percent),
+                                            Err(error) => damage.merge(app.set_error(Some(format!("cannot set display brightness: {error}")))),
+                                        }
                                     }
                                     continue;
                                 }
                                 let command = app.handle(message);
                                 if let Some(command) = command
-                                    && !session.send_command(command)
+                                    && let Some(session) = session.as_ref()
+                                    && let Err(error) = session.send_command(command)
                                 {
-                                    return Err(IoError::other("media session stopped").into());
+                                    damage.merge(app.set_error(Some(error.to_string())));
                                 }
                             }
                             if let Some(transport) = app.take_pending_transport()
                                 && let Some(config) = endpoints.select(transport)
                             {
-                                session.set_config(config);
+                                pending_artwork = None;
+                                if let Some(session) = session.as_ref() {
+                                    session.set_config(config);
+                                }
                             }
                             cursor = if down {
                                 mouse::Cursor::Available(point)
@@ -658,19 +724,32 @@ async fn render_connection(
                         let release = [event::Event::Mouse(mouse::Event::ButtonReleased(
                             mouse::Button::Left,
                         ))];
-                        let messages = target.update(app, &release, mouse::Cursor::Unavailable);
+                        let _ = target.update(app, &release, mouse::Cursor::Unavailable);
                         if let Some(app) = current_app.as_mut() {
-                            for message in messages {
-                                let _ = app.handle(message);
-                            }
+                            app.cancel_interaction();
                         }
                     }
                     down = false;
                     last_point = None;
                     cursor = mouse::Cursor::Unavailable;
-                    target.toggle_screen_power()?;
+                    if let Err(error) = target.toggle_screen_power()
+                        && let Some(app) = current_app.as_mut()
+                    {
+                        app.set_error(Some(format!("cannot toggle screen power: {error}")));
+                    }
+                    if !target.screen_is_off()
+                        && let Some(app) = current_app.as_ref()
+                    {
+                        target.render(app, cursor, DamageSet::full())?;
+                    }
                 }
-                Some(InputUpdate::Error(error)) => return Err(IoError::other(error).into()),
+                Some(InputUpdate::Error(error)) => {
+                    tracing::warn!(%error, "input device stopped");
+                    if let Some(app) = current_app.as_mut() {
+                        let damage = app.set_error(Some(format!("input device stopped: {error}")));
+                        target.render(app, cursor, damage)?;
+                    }
+                }
                 None => input_events = None,
             },
             _ = position_updates.tick() => {
@@ -701,15 +780,25 @@ async fn render_connection(
             line = input.next_line(), if input_open => match line? {
                 Some(line) if line.trim().is_empty() => {}
                 Some(line) => {
-                    for message in parse_control_messages(&line)? {
-                        if let Some(app) = current_app.as_mut() {
-                            let command = app.handle(message);
-                            if let Some(command) = command
-                                && !session.send_command(command)
+                    if let Some(app) = current_app.as_mut() {
+                        let messages = match parse_control_messages(&line) {
+                            Ok(messages) => messages,
+                            Err(error) => {
+                                let damage = app.set_error(Some(error.to_string()));
+                                target.render(app, cursor, damage)?;
+                                continue;
+                            }
+                        };
+                        let mut damage = message_damage(&messages);
+                        for message in messages {
+                            if let Some(command) = app.handle(message)
+                                && let Some(session) = session.as_ref()
+                                && let Err(error) = session.send_command(command)
                             {
-                                return Err(IoError::other("media session stopped").into());
+                                damage.merge(app.set_error(Some(error.to_string())));
                             }
                         }
+                        target.render(app, cursor, damage)?;
                     }
                 }
                 None => input_open = false,

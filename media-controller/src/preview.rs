@@ -7,50 +7,36 @@ use std::{
 
 use iced_renderer::Renderer;
 use iced_runtime::{
-    core::{
-        Color, Font, Pixels, Size, mouse,
-        renderer::{self, Headless},
-    },
-    user_interface::{self, UserInterface},
+    core::{Font, Pixels, mouse},
+    user_interface,
 };
-use iced_widget::Theme;
+use media_controller::app::{App, DamageSet, FrameBuffer, draw};
 
-use media_controller::app::App;
-
-// Match the TF790 panel's native aspect ratio in local UI previews.
-pub(super) const SCREEN_WIDTH: u32 = 1600;
-pub(super) const SCREEN_HEIGHT: u32 = 600;
-
+/// Use exactly the panel's compositing path, including artwork-driven backgrounds and colours.
 pub fn write_ppm(app: &App, path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
-    let size = Size::new(SCREEN_WIDTH, SCREEN_HEIGHT);
-    let rgba = render_rgba(app, size, 1.0, Color::TRANSPARENT);
+    let geometry = app.geometry();
+    let mut frame = FrameBuffer::new(geometry);
+    let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
+    let _ = draw(
+        app,
+        user_interface::Cache::new(),
+        &mut renderer,
+        &mut frame,
+        &mut |_, _, _, _, _| {},
+        mouse::Cursor::Unavailable,
+        DamageSet::full(),
+    );
     let mut output = BufWriter::new(File::create(path)?);
-    write!(output, "P6\n{SCREEN_WIDTH} {SCREEN_HEIGHT}\n255\n")?;
-    for pixel in rgba.as_chunks::<4>().0 {
-        output.write_all(&pixel[..3])?;
+    write!(output, "P6\n{} {}\n255\n", geometry.width, geometry.height)?;
+    // One write per scanline, instead of a write call for each of the 960,000 pixels.
+    let mut row = Vec::with_capacity(geometry.width as usize * 3);
+    for pixels in frame.pixels().chunks_exact(geometry.width as usize) {
+        row.clear();
+        for &pixel in pixels {
+            row.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
+        }
+        output.write_all(&row)?;
     }
     output.flush()?;
     Ok(())
-}
-
-pub fn render_rgba(app: &App, output_size: Size<u32>, scale: f32, background: Color) -> Vec<u8> {
-    let screen = Size::new(
-        output_size.width as f32 / scale,
-        output_size.height as f32 / scale,
-    );
-    let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
-    let mut ui = UserInterface::build(
-        app.view(),
-        screen,
-        user_interface::Cache::new(),
-        &mut renderer,
-    );
-    ui.draw(
-        &mut renderer,
-        &Theme::Dark,
-        &renderer::Style::default(),
-        mouse::Cursor::Unavailable,
-    );
-
-    renderer.screenshot(output_size, scale, background)
 }

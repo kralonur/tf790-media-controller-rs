@@ -4,7 +4,11 @@
 // with it rather than restyled for lints.
 #![allow(clippy::manual_range_contains)]
 
-use std::{borrow::Cow, io, time::Instant};
+use std::{
+    borrow::Cow,
+    io,
+    time::{Duration, Instant},
+};
 
 use iced_renderer::Renderer;
 use iced_runtime::{
@@ -17,12 +21,19 @@ use iced_runtime::{
 };
 use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Theme, opaque};
 use image::imageops::FilterType;
-use media_protocol::{ClientCommand, StateSnapshot as State};
+use media_protocol::{
+    ClientCommand, StateSnapshot as State,
+    framing::{MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION},
+};
 
 // Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
 // The seek slider uses one step per one-tenth of a percent.
 pub const SEEK_STEPS: u32 = 1000;
+// Allow 1.5 seconds of player rounding/network delay when acknowledging a seek.
+const POSITION_SLACK_US: u64 = 1_500_000;
+// Revert optimistic controls if the host hasn't acknowledged them within three seconds.
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 // The layout is authored against this canvas and scaled to whatever the panel reports.
@@ -56,6 +67,12 @@ impl PanelGeometry {
             height,
             scale: if scale > 0.0 { scale } else { 1.0 },
         }
+    }
+
+    pub fn artwork_size(self) -> u32 {
+        (ARTWORK_SIZE as f32 * self.scale)
+            .round()
+            .clamp(MIN_ARTWORK_DIMENSION as f32, MAX_ARTWORK_DIMENSION as f32) as u32
     }
 
     // Layout space the UI is built in; never smaller than the canvas.
@@ -178,6 +195,7 @@ impl DamageSet {
         self,
         previous: &LayoutBounds,
         current: &LayoutBounds,
+        previous_cursor: mouse::Cursor,
         cursor: mouse::Cursor,
         logical: Size<f32>,
     ) -> Vec<Rectangle> {
@@ -238,16 +256,14 @@ impl DamageSet {
             current.footer,
         );
 
-        if self.contains(DAMAGE_INPUT)
-            && let mouse::Cursor::Available(point) = cursor
-            && let Some((id, current_rect)) = smallest_tagged(current, point)
-        {
-            // Repaint both the widget's previous and current rectangles, whatever it is.
-            if let Some((_, previous_rect)) = previous.tagged.iter().find(|(other, _)| other == id)
-            {
-                regions.push(*previous_rect);
+        if self.contains(DAMAGE_INPUT) {
+            for (layout, cursor) in [(previous, previous_cursor), (current, cursor)] {
+                if let mouse::Cursor::Available(point) = cursor
+                    && let Some((_, rect)) = smallest_tagged(layout, point)
+                {
+                    regions.push(*rect);
+                }
             }
-            regions.push(*current_rect);
         }
 
         merge_regions(regions, logical)
@@ -455,8 +471,8 @@ impl App {
         self.state.as_ref()
     }
 
-    pub fn artwork_key(&self) -> Option<String> {
-        self.artwork.as_ref().map(|(key, _)| key.clone())
+    pub fn artwork_key(&self) -> Option<&str> {
+        self.artwork.as_ref().map(|(key, _)| key.as_str())
     }
 
     pub fn selected_transport(&self) -> TransportMode {
@@ -469,6 +485,11 @@ impl App {
 
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    pub fn cancel_interaction(&mut self) {
+        self.seek_draft = None;
+        self.volume_draft = None;
     }
 
     pub fn brightness_available(&self) -> bool {
@@ -504,6 +525,10 @@ impl App {
                     | DAMAGE_FOOTER,
             );
         }
+        let position = self.position_us_at(Instant::now());
+        if let Some(player) = self.state.as_mut().and_then(|state| state.player.as_mut()) {
+            player.position_us = Some(position);
+        }
         self.connected = false;
         self.seek_draft = None;
         self.seek_pending = None;
@@ -516,7 +541,7 @@ impl App {
     pub fn set_error(&mut self, error: Option<String>) -> DamageSet {
         let mut damage = DamageSet::default();
         if self.error != error {
-            damage.add(DAMAGE_FOOTER);
+            damage.add(DAMAGE_FOOTER | DAMAGE_VOLUME);
         }
         if let Some(pending) = self.seek_pending.take() {
             self.position_anchor = pending.previous_anchor;
@@ -558,14 +583,14 @@ impl App {
             return damage;
         }
         // Re-applying the artwork already on screen would re-decode the image for no change.
-        if self.artwork_key().as_deref() == Some(key) {
+        if self.artwork_key() == Some(key) {
             return damage;
         }
         match bytes.and_then(|bytes| {
             rounded_artwork(
                 bytes,
-                self.screen.artwork_width() as u32,
-                self.screen.artwork_height() as u32,
+                self.geometry.artwork_size(),
+                self.geometry.artwork_size(),
             )
         }) {
             Some((handle, accent, backdrop)) => {
@@ -1088,7 +1113,8 @@ fn background_pixels(geometry: PanelGeometry, colors: BackdropColors) -> Vec<u32
     pixels
 }
 
-// TinySkia returns premultiplied RGBA. Blend it over the cached gradient
+// Iced's TinySkia adapter pre-swizzles colours and artwork to premultiplied BGRA.
+// Blend its native 0xAARRGGBB pixels over the cached gradient
 // without asking the renderer to repaint a million-pixel image every frame.
 fn composite_pixel(rgba: u32, bg: u32) -> u32 {
     let alpha = rgba >> 24;
@@ -1218,12 +1244,26 @@ fn rounded_artwork(
     width: u32,
     height: u32,
 ) -> Option<(iced_runtime::core::image::Handle, Accent, BackdropColors)> {
-    let image = image::load_from_memory(bytes).ok()?;
+    // Network covers are PNG, capped by the host at 2048 pixels per side. Bound decoded
+    // allocations too: the panel has only 256 MB and compressed-size limits are insufficient.
+    const MAX_DECODE_BYTES: u64 = 32 * 1024 * 1024;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
     let accent = Accent::from_image(&image);
     let backdrop = BackdropColors::from_image(&image);
-    let mut pixels = image
-        .resize_to_fill(width, height, FilterType::Triangle)
-        .to_rgba8();
+    let mut pixels = if image.width() == width && image.height() == height {
+        image.into_rgba8()
+    } else {
+        image
+            .resize_to_fill(width, height, FilterType::Triangle)
+            .into_rgba8()
+    };
     let radius = (height as f32 * (26.0 / 338.0)).round();
     let max_x = width.saturating_sub(1);
     let max_y = height.saturating_sub(1);
@@ -1254,22 +1294,20 @@ impl App {
         let Some(player) = self.state.as_ref().and_then(|state| state.player.as_ref()) else {
             return 0;
         };
-        let duration = player.duration_us.unwrap_or(0).max(0);
+        let playing = self.connected && player.status == "Playing";
         let pending = self
             .seek_pending
             .as_ref()
             .filter(|pending| player.track_id.as_deref() == Some(pending.track_id.as_str()));
         let position = if let Some(pending) = pending {
-            pending
-                .position_us
-                .saturating_add(if player.status == "Playing" {
-                    now.duration_since(pending.at)
-                        .as_micros()
-                        .min(i64::MAX as u128) as i64
-                } else {
-                    0
-                })
-        } else if player.status == "Playing" {
+            pending.position_us.saturating_add(if playing {
+                now.duration_since(pending.at)
+                    .as_micros()
+                    .min(i64::MAX as u128) as i64
+            } else {
+                0
+            })
+        } else if playing {
             self.position_anchor
                 .map(|anchor| {
                     anchor.position_us.saturating_add(
@@ -1283,7 +1321,10 @@ impl App {
         } else {
             player.position_us.unwrap_or(0)
         };
-        position.clamp(0, duration)
+        match player.duration_us.filter(|duration| *duration > 0) {
+            Some(duration) => position.clamp(0, duration),
+            None => position.max(0),
+        }
     }
 
     fn volume_percent(&self) -> u32 {
@@ -1296,14 +1337,32 @@ impl App {
     pub fn apply_state(&mut self, state: State) -> DamageSet {
         let now = Instant::now();
         let mut damage = state_damage(self.state.as_ref(), &state);
+        if !self.connected {
+            damage.add(
+                DAMAGE_HEADER
+                    | DAMAGE_DETAILS
+                    | DAMAGE_SEEK
+                    | DAMAGE_CONTROLS
+                    | DAMAGE_VOLUME
+                    | DAMAGE_MUTE
+                    | DAMAGE_FOOTER,
+            );
+        }
+        if self.error.is_some() {
+            damage.add(DAMAGE_FOOTER | DAMAGE_VOLUME);
+        }
         let new_player = state.player.as_ref();
         let new_track = new_player.and_then(|player| player.track_id.as_deref());
         let position = new_player.and_then(|player| player.position_us);
-        let position_drift = position
-            .is_some_and(|position| position.abs_diff(self.position_us_at(now)) > 1_500_000);
+        let position_drift = position.is_some_and(|position| {
+            position.abs_diff(self.position_us_at(now)) > POSITION_SLACK_US
+        });
         let mut sync_position = state.position_sync
             || self.position_anchor.is_none()
-            || position_context_changed(self.state.as_ref(), &state)
+            || self
+                .state
+                .as_ref()
+                .is_none_or(|old| old.position_context_changed(&state))
             || position_drift;
 
         if let Some(pending) = self.seek_pending.as_ref() {
@@ -1317,7 +1376,8 @@ impl App {
                     } else {
                         0
                     };
-                    position.abs_diff(pending.position_us.saturating_add(elapsed)) <= 1_500_000
+                    position.abs_diff(pending.position_us.saturating_add(elapsed))
+                        <= POSITION_SLACK_US
                 });
             if acknowledged || !same_track {
                 self.seek_pending = None;
@@ -1352,17 +1412,21 @@ impl App {
 
     pub fn expire_pending(&mut self, now: Instant) -> DamageSet {
         let mut damage = DamageSet::default();
-        if self.seek_pending.as_ref().is_some_and(|pending| {
-            now.duration_since(pending.at) >= std::time::Duration::from_secs(3)
-        }) {
+        if self
+            .seek_pending
+            .as_ref()
+            .is_some_and(|pending| now.duration_since(pending.at) >= CONTROL_ACK_TIMEOUT)
+        {
             if let Some(pending) = self.seek_pending.take() {
                 self.position_anchor = pending.previous_anchor;
             }
             damage.add(DAMAGE_SEEK);
         }
-        if self.volume_pending.as_ref().is_some_and(|pending| {
-            now.duration_since(pending.at) >= std::time::Duration::from_secs(3)
-        }) {
+        if self
+            .volume_pending
+            .as_ref()
+            .is_some_and(|pending| now.duration_since(pending.at) >= CONTROL_ACK_TIMEOUT)
+        {
             self.volume_pending = None;
             damage.add(DAMAGE_VOLUME);
         }
@@ -1494,10 +1558,10 @@ impl App {
             .width(Length::Fill);
 
         let status_badge = player.map(|player| {
-            let status_text = if player.status == "Playing" {
-                "PLAYING"
-            } else {
-                "PAUSED"
+            let status_text = match player.status.as_str() {
+                "Playing" => "PLAYING",
+                "Paused" => "PAUSED",
+                _ => "STOPPED",
             };
             Container::new(label(status_text, 16).color(accent.color_at(0.85)))
                 .padding([4, 16])
@@ -1651,7 +1715,11 @@ impl App {
 
         let volume = self.volume_percent();
         let muted = self.state.as_ref().is_some_and(|state| state.muted);
-        let volume_enabled = self.connected;
+        let volume_enabled = self.connected
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.volume_available);
         let volume_bar = Slider::new(0..=100, volume, Message::VolumeChanged)
             .on_release(Message::VolumeReleased)
             .style(move |_, _| slider_appearance(volume_enabled, accent))
@@ -1703,7 +1771,7 @@ impl App {
                                 TransportIcon::Speaker
                             }),
                             accent,
-                            self.connected.then_some(Message::Mute),
+                            volume_enabled.then_some(Message::Mute),
                         ))
                         .id("tf790.mute")
                         .padding([0, 4]),
@@ -1754,6 +1822,12 @@ impl App {
         .id("tf790.volume");
         let footer = self.error.as_deref().unwrap_or(if !self.connected {
             "Connect to your PC to start controlling playback"
+        } else if self
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.volume_available)
+        {
+            "Host volume unavailable — check PipeWire and wpctl on your PC"
         } else {
             ""
         });
@@ -1780,6 +1854,7 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill);
         let canvas: Element<'_, Message, Theme, Renderer> = if self.settings_open {
+            let brightness_available = self.brightness_available;
             let mut settings_content = Column::new()
                 .spacing(10)
                 .push(
@@ -1787,7 +1862,15 @@ impl App {
                         .align_y(Alignment::Center)
                         .push(secondary("DISPLAY BRIGHTNESS", 18).width(Length::Fill))
                         .push(
-                            label(format!("{}%", self.brightness_percent), 24).color(accent_color),
+                            label(
+                                if brightness_available {
+                                    format!("{}%", self.brightness_percent)
+                                } else {
+                                    "N/A".to_owned()
+                                },
+                                24,
+                            )
+                            .color(accent_color),
                         ),
                 )
                 .push(
@@ -1796,7 +1879,7 @@ impl App {
                         self.brightness_percent,
                         Message::BrightnessChanged,
                     )
-                    .style(move |_, _| slider_appearance(true, accent))
+                    .style(move |_, _| slider_appearance(brightness_available, accent))
                     .width(Length::Fill)
                     .height(32),
                 );
@@ -1900,7 +1983,9 @@ impl App {
                 return None;
             }
             Message::BrightnessChanged(value) => {
-                self.brightness_percent = value.clamp(BRIGHTNESS_MIN_PERCENT, 100);
+                if self.brightness_available {
+                    self.brightness_percent = value.clamp(BRIGHTNESS_MIN_PERCENT, 100);
+                }
                 return None;
             }
             message => message,
@@ -1910,20 +1995,30 @@ impl App {
         }
         let player = self.state.as_ref().and_then(|state| state.player.as_ref());
         match message {
-            Message::Previous => player.map(|player| ClientCommand::Previous {
-                player_id: player.id.clone(),
-            }),
+            Message::Previous => {
+                player
+                    .filter(|player| player.can_previous)
+                    .map(|player| ClientCommand::Previous {
+                        player_id: player.id.clone(),
+                    })
+            }
             Message::PlayPause => player.map(|player| ClientCommand::PlayPause {
                 player_id: player.id.clone(),
             }),
-            Message::Next => player.map(|player| ClientCommand::Next {
-                player_id: player.id.clone(),
-            }),
+            Message::Next => {
+                player
+                    .filter(|player| player.can_next)
+                    .map(|player| ClientCommand::Next {
+                        player_id: player.id.clone(),
+                    })
+            }
             Message::SeekChanged(value) => {
-                if player
-                    .is_some_and(|player| player.can_seek && player.duration_us.unwrap_or(0) > 0)
-                {
-                    self.seek_draft = Some(value);
+                if player.is_some_and(|player| {
+                    player.can_seek
+                        && player.duration_us.unwrap_or(0) > 0
+                        && player.track_id.is_some()
+                }) {
+                    self.seek_draft = Some(value.min(SEEK_STEPS));
                     if let Some(pending) = self.seek_pending.take() {
                         self.position_anchor = pending.previous_anchor;
                     }
@@ -1960,8 +2055,13 @@ impl App {
                     }
                 })
             }
-            Message::VolumeChanged(value) => {
-                self.volume_draft = Some(value);
+            Message::VolumeChanged(value)
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.volume_available) =>
+            {
+                self.volume_draft = Some(value.min(100));
                 self.volume_pending = None;
                 None
             }
@@ -1972,22 +2072,31 @@ impl App {
                 });
                 ClientCommand::Volume { percent }
             }),
-            Message::Mute => self.state.as_ref().map(|state| ClientCommand::Mute {
-                muted: !state.muted,
-            }),
-            Message::SelectNextPlayer => self.state.as_ref().and_then(|state| {
-                let current = player.map(|player| player.id.as_str());
-                let index = state
-                    .players
-                    .iter()
-                    .position(|id| Some(id.as_str()) == current)
-                    .unwrap_or(0);
-                state
-                    .players
-                    .get((index + 1) % state.players.len())
-                    .map(|id| ClientCommand::Select { id: id.clone() })
-            }),
-            Message::ToggleSettings
+            Message::Mute => self
+                .state
+                .as_ref()
+                .filter(|state| state.volume_available)
+                .map(|state| ClientCommand::Mute {
+                    muted: !state.muted,
+                }),
+            Message::SelectNextPlayer => self
+                .state
+                .as_ref()
+                .filter(|state| !state.players.is_empty())
+                .and_then(|state| {
+                    let current = player.map(|player| player.id.as_str());
+                    let index = state
+                        .players
+                        .iter()
+                        .position(|id| Some(id.as_str()) == current)
+                        .unwrap_or(0);
+                    state
+                        .players
+                        .get((index + 1) % state.players.len())
+                        .map(|id| ClientCommand::Select { id: id.clone() })
+                }),
+            Message::VolumeChanged(_)
+            | Message::ToggleSettings
             | Message::SelectTransport(_)
             | Message::BrightnessChanged(_) => None,
         }
@@ -2024,25 +2133,6 @@ pub fn message_damage(messages: &[Message]) -> DamageSet {
     damage
 }
 
-fn position_context_changed(old: Option<&State>, new: &State) -> bool {
-    let Some(old) = old else {
-        return true;
-    };
-    match (&old.player, &new.player) {
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => true,
-        (Some(a), Some(b)) => {
-            a.id != b.id
-                || a.status != b.status
-                || a.title != b.title
-                || a.artist != b.artist
-                || a.track_id != b.track_id
-                || a.duration_us != b.duration_us
-                || a.position_us.is_some() != b.position_us.is_some()
-        }
-    }
-}
-
 fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
     let mut damage = DamageSet::default();
     let Some(old) = old else {
@@ -2061,6 +2151,9 @@ fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
 
     if (old.players.len() > 1) != (new.players.len() > 1) {
         damage.add(DAMAGE_HEADER);
+    }
+    if old.volume_available != new.volume_available {
+        damage.add(DAMAGE_VOLUME | DAMAGE_MUTE | DAMAGE_FOOTER);
     }
     if old.volume != new.volume {
         damage.add(DAMAGE_VOLUME);
@@ -2114,15 +2207,21 @@ fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
 pub struct FrameBuffer {
     pixels: Vec<u32>,
     layout: LayoutBounds,
+    cursor: mouse::Cursor,
     clip_mask: tiny_skia::Mask,
     viewport: iced_renderer::graphics::Viewport,
 }
 
 impl FrameBuffer {
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
     pub fn new(geometry: PanelGeometry) -> Self {
         Self {
             pixels: vec![0; geometry.width as usize * geometry.height as usize],
             layout: LayoutBounds::default(),
+            cursor: mouse::Cursor::Unavailable,
             clip_mask: tiny_skia::Mask::new(geometry.width, geometry.height)
                 .expect("clip mask matches the panel geometry"),
             viewport: iced_renderer::graphics::Viewport::with_physical_size(
@@ -2159,7 +2258,40 @@ pub fn draw(
     ui.draw(renderer, &Theme::Dark, &renderer::Style::default(), cursor);
     let mut current_layout = LayoutBounds::default();
     ui.operate(renderer, &mut current_layout);
-    let regions = damage.regions(&frame.layout, &current_layout, cursor, logical);
+    let regions = damage.regions(
+        &frame.layout,
+        &current_layout,
+        frame.cursor,
+        cursor,
+        logical,
+    );
+    frame.layout = current_layout;
+    frame.cursor = cursor;
+    // Snap dirty bounds to physical pixels before rendering and compositing. Otherwise a
+    // fractional scale can leave old, already-composited edge pixels inside the blit bounds.
+    let physical = Size::new(geometry.width as f32, geometry.height as f32);
+    let physical_regions = merge_regions(
+        regions
+            .into_iter()
+            .map(|region| {
+                let (x0, y0, x1, y1) = pixel_bounds(region, geometry);
+                Rectangle::new(
+                    Point::new(x0 as f32, y0 as f32),
+                    Size::new((x1 - x0) as f32, (y1 - y0) as f32),
+                )
+                .expand(1.0) // Include antialiased border ink just outside widget bounds.
+            })
+            .collect(),
+        physical,
+    );
+    let pixel_regions: Vec<_> = physical_regions
+        .iter()
+        .map(|region| layout_bounds(*region, physical))
+        .collect();
+    let regions: Vec<_> = physical_regions
+        .into_iter()
+        .map(|region| region * (1.0 / geometry.scale))
+        .collect();
     let cache = ui.into_cache();
     if regions.is_empty() {
         return cache;
@@ -2179,18 +2311,14 @@ pub fn draw(
         Color::TRANSPARENT,
     );
 
-    for region in &regions {
+    for &(x0, y0, x1, y1) in &pixel_regions {
         composite_region(
             &mut frame.pixels,
-            pixel_bounds(*region, geometry),
+            (x0, y0, x1, y1),
             geometry,
             &app.background,
         );
-    }
-    for region in &regions {
-        let (x0, y0, x1, y1) = pixel_bounds(*region, geometry);
         blit(&frame.pixels, x0, y0, x1, y1);
     }
-    frame.layout = current_layout;
     cache
 }

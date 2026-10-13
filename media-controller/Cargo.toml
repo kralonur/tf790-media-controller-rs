@@ -18,6 +18,8 @@ media-model = { path = "../media-model" }
 media-protocol = { path = "../media-protocol" }
 png = { workspace = true }
 tiny-skia = { workspace = true, features = ["std", "simd"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

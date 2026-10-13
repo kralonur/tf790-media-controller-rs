@@ -15,6 +15,18 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--help" | "-h") => {
+            use std::io::Write;
+            writeln!(
+                std::io::stdout().lock(),
+                "usage: media-host\n\nServe MPRIS playback over QUIC. Run inside your desktop session.\nConfiguration: TF790_BIND, TF790_CONFIG_DIR, TF790_STATE_INTERVAL_MS,\nTF790_FETCH_EXTERNAL_ARTWORK. See docs/configuration.md."
+            )?;
+            return Ok(());
+        }
+        Some(_) => anyhow::bail!("unknown argument; use --help"),
+        None => {}
+    }
     // rustls can end up with more than one crypto provider compiled in; say which one is ours
     // rather than letting it guess during the first handshake.
     rustls::crypto::ring::default_provider()
@@ -33,10 +45,13 @@ fn main() -> Result<()> {
         "credentials loaded (token, certificate, key)"
     );
 
-    let players = players::Players::new()
-        .context("cannot reach the session D-Bus; run this inside your desktop session")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(stream::serve(config, credentials, players))
+    runtime.block_on(async {
+        let players = players::Players::new()
+            .await
+            .context("cannot reach the session D-Bus; run this inside your desktop session")?;
+        stream::serve(config, credentials, players).await
+    })
 }
