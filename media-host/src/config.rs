@@ -26,20 +26,24 @@ impl Config {
         let bind = match env::var("TF790_BIND") {
             Ok(value) => value
                 .parse()
-                .with_context(|| format!("TF790_BIND is not an address: {value}"))?,
-            Err(_) => DEFAULT_BIND
+                .context("TF790_BIND must be an IP:PORT address")?,
+            Err(env::VarError::NotPresent) => DEFAULT_BIND
                 .parse()
                 .context("the default bind address is invalid")?,
+            Err(env::VarError::NotUnicode(_)) => anyhow::bail!("TF790_BIND must be valid UTF-8"),
         };
 
         let interval = match env::var("TF790_STATE_INTERVAL_MS") {
             Ok(value) => {
                 let millis = value
                     .parse()
-                    .with_context(|| format!("TF790_STATE_INTERVAL_MS is not a number: {value}"))?;
+                    .context("TF790_STATE_INTERVAL_MS must be an unsigned integer")?;
                 Duration::from_millis(millis)
             }
-            Err(_) => DEFAULT_STATE_INTERVAL,
+            Err(env::VarError::NotPresent) => DEFAULT_STATE_INTERVAL,
+            Err(env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("TF790_STATE_INTERVAL_MS must be valid UTF-8")
+            }
         };
         if interval < MIN_STATE_INTERVAL {
             anyhow::bail!(

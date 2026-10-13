@@ -5,10 +5,11 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -35,13 +36,24 @@ impl Credentials {
         let key = env::var_os("TF790_QUIC_KEY")
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join("key.pem"));
-        if !cert.exists() || !key.exists() {
-            generate_certificate(&cert, &key)?;
+        match (cert.try_exists()?, key.try_exists()?) {
+            (true, true) => {}
+            (false, false)
+                if env::var_os("TF790_QUIC_CERT").is_none()
+                    && env::var_os("TF790_QUIC_KEY").is_none() =>
+            {
+                generate_certificate(&cert, &key)?;
+            }
+            _ => bail!(
+                "certificate/key pair is incomplete; restore both files instead of silently changing the pinned identity"
+            ),
         }
 
         let token = match env::var("TF790_TOKEN") {
             Ok(token) if !token.is_empty() => token,
-            _ => load_or_create_token(&dir.join("token"))?,
+            Ok(_) => bail!("TF790_TOKEN is empty"),
+            Err(env::VarError::NotPresent) => load_or_create_token(&dir.join("token"))?,
+            Err(env::VarError::NotUnicode(_)) => bail!("TF790_TOKEN must be valid UTF-8"),
         };
 
         Ok(Self {
@@ -66,17 +78,23 @@ fn config_dir() -> PathBuf {
 fn generate_certificate(cert: &Path, key: &Path) -> Result<()> {
     let certified = rcgen::generate_simple_self_signed(vec!["tf790-media-host".to_owned()])
         .context("cannot generate a certificate")?;
-    fs::write(cert, certified.cert.pem())
-        .with_context(|| format!("cannot write {}", cert.display()))?;
-    write_private(key, certified.signing_key.serialize_pem().as_bytes())
+    write_private(key, certified.signing_key.serialize_pem().as_bytes())?;
+    write_private(cert, certified.cert.pem().as_bytes())
 }
 
 fn load_or_create_token(path: &Path) -> Result<String> {
-    if let Ok(token) = fs::read_to_string(path) {
-        let token = token.trim();
-        if !token.is_empty() {
+    match fs::read_to_string(path) {
+        Ok(token) => {
+            let token = token.trim();
+            if token.is_empty() {
+                bail!(
+                    "stored token is empty; restore it or explicitly remove it to generate a new one"
+                );
+            }
             return Ok(token.to_owned());
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
     let mut bytes = [0u8; TOKEN_BYTES];
     SystemRandom::new()
@@ -88,12 +106,19 @@ fn load_or_create_token(path: &Path) -> Result<String> {
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
-    fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot restrict permissions on {}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Restrict access at creation, not after a window of world-readable secret contents.
+        options.mode(0o600);
     }
-    Ok(())
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("cannot persist {}", path.display()))
 }
