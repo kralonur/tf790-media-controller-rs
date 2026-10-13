@@ -97,6 +97,9 @@
               export CXX_armv7_unknown_linux_musleabihf=${armCxx}/bin/tf790-arm-cxx
               export AR_armv7_unknown_linux_musleabihf=${armAr}/bin/tf790-arm-ar
               export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=${armCc}/bin/tf790-arm-cc
+              # These C crypto routines do not unwind across Rust FFI. Suppress C unwind
+              # tables to avoid Zig/LLVM's undefined ARM.exidx relocation in ring.
+              export CFLAGS_armv7_unknown_linux_musleabihf="''${CFLAGS_armv7_unknown_linux_musleabihf:-} -fno-unwind-tables -fno-asynchronous-unwind-tables"
               export RUSTFLAGS='-C link-self-contained=no -C target-feature=-crt-static -C link-arg=-dynamic'
 
               exec cargo build --locked --release -p media-controller
