@@ -37,9 +37,11 @@ them; an unconfigured choice is disabled. Switching endpoints affects only the c
 is not persisted — after a reboot the unit starts on `TF790_TRANSPORT` again. A single
 `TF790_HOST` works without any of the per-transport variables.
 
-A missing or wrong token, endpoint or fingerprint shows on the panel as `DISCONNECTED` with
-`timed out`. The interface itself keeps running, so a connection problem never looks like a broken
-install.
+In watch modes, missing or invalid connection settings show on the panel as `DISCONNECTED` with
+a configuration error; brightness and local display controls remain usable. Bad tokens report
+`unauthorized`, while unreachable endpoints time out and reconnect automatically. A rejected
+playback command is shown without disconnecting the session. `--connect` reports a failure instead
+of retrying indefinitely.
 
 ## The USB link
 
@@ -91,12 +93,14 @@ reach it over Wi-Fi. A firewall that drops the packets looks exactly like a wron
 Everything the panel needs — the host's address, the shared token and the certificate fingerprint —
 is given to it at build time and then kept on the unit
 ([where](#connection-settings)). Change anything on the host side and the panel keeps trying the
-old values: `DISCONNECTED` with `timed out`, while the client itself runs fine.
+old values and shows `DISCONNECTED` with a connection error, while the client itself runs fine.
+An unreachable address times out; a rejected token or mismatched certificate reports an
+authentication or certificate error.
 
 | What changed | What the panel does | What to do |
 |---|---|---|
 | The PC's LAN address (DHCP lease moved) | The Wi-Fi endpoint stops connecting; the USB endpoint is unaffected, since that address did not change | Build the card again — `--wifi` re-derives the address — and boot the unit once with it |
-| `~/.config/tf790` deleted, or the host started with new `TF790_TOKEN` / `TF790_QUIC_CERT` | The token or fingerprint no longer matches, and the host logs no new client | Same: build the card again, which reads the current token and certificate out of `~/.config/tf790` (`--host-config DIR` elsewhere), and boot the unit once |
+| `~/.config/tf790` deleted, or the host started with new `TF790_TOKEN` / `TF790_QUIC_CERT` | The token or fingerprint no longer matches; the host does not log a successful authentication | Build the card again using the saved credentials in `~/.config/tf790` (`--host-config DIR` elsewhere). If the host uses environment overrides, supply matching `--token` / `--cert` values. Boot the unit once |
 | The panel is taken to a different network | The panel joins whatever `wifi.txt` says and dials the same host address | If the host is not reachable there, give it an address on that network and set `TF790_WIFI_HOST` to it |
 
 One card boot is enough, and it is permanent: the card's launcher writes its `client.env` to
@@ -111,8 +115,10 @@ directly over a shell — the card's `debug1` hook can give you one
 The media host is its own program (`nix run .#media-host`): it serves whatever is playing on this
 machine to any client that authenticates. It needs nothing configured to start — on first run it
 creates a token, a certificate and a key under `$XDG_CONFIG_HOME/tf790` (`~/.config/tf790`) and
-keeps them there. It knows nothing about the screen on the other end; the panel's card builder is
-what reads those files and puts them on a card.
+keeps them there. Secret files are created with mode 600. An incomplete certificate/key pair or
+an unreadable/empty saved token is reported rather than silently replacing the pinned identity.
+It knows nothing about the screen on the other end; the panel's card builder is what reads those
+files and puts them on a card.
 
 | Variable | Meaning |
 |---|---|
@@ -129,8 +135,11 @@ that from the geometry it found on the device, so the host keeps no size of its 
 reads the token and certificate out of `$XDG_CONFIG_HOME/tf790` and puts them on the card.
 
 It reads players over **MPRIS** on your session D-Bus and sets volume through PipeWire's `wpctl`,
-so it runs as your user inside your desktop session. Anyone with the token can control your players,
-so treat it like a password.
+so it runs as your user inside your desktop session. Missing PipeWire or `wpctl` disables volume
+controls, not playback control, and volume availability is retried automatically. Up to eight
+concurrent connections share the same player selection; commands are serialized. Authentication
+has a five-second deadline, including opening the control stream. Anyone with the token can
+control your players, so treat it like a password.
 
 ## Runtime behaviour
 
@@ -144,12 +153,14 @@ LD_LIBRARY_PATH="/usr/lib/eyesee-mpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   on a graceful shutdown — including SIGTERM from a service manager.
 - **Flash.** The client does not touch flash configuration. Only `fb0` is written; the other
   framebuffers on this device are not usable and writing them hangs the kernel.
-- **Touch.** `/dev/input/event0` by default. Coordinates are mapped to the design canvas, so
-  hit-testing works at any panel scale.
+- **Touch.** `/dev/input/event0` by default. Coordinates are mapped to logical panel space,
+  including letterbox margins. Press/release edges are preserved even for a tap delivered in one
+  device read; redundant queued motion is dropped.
 - **Power button.** The `KEY_POWER` device is grabbed exclusively for as long as the client runs,
   which prevents a duplicate toggle from the vendor firmware. Pressing it turns the backlight off
   and restores the previous level on the next press. Playback and networking continue while the
-  screen is off; touch does not wake it, and there is no inactivity timeout.
+  screen is off, without rasterizing frames; waking forces a full repaint. Touch does not wake it,
+  and there is no inactivity timeout. A missing power-key device is a warning, not a startup failure.
 - **Brightness.** If `/dev/disp` is present, the settings panel exposes display brightness and
   restores the value the hardware had when the process started — it is a per-session setting, not
   persisted across restarts.
@@ -161,6 +172,7 @@ What the binary needs on the device (the display library, the loader, the networ
 
 | Mode | What it does |
 |---|---|
+| `--help` / `-h` | show usage without opening hardware or connecting |
 | `--watch-fbdev` | run on the panel: framebuffer output plus touchscreen input |
 | `--fbdev <empty\|playing>` | render a fixture state to the panel |
 | `--preview <mode> <out.ppm> [cover.png]` | render a fixture state to a PPM file, no hardware |
@@ -179,9 +191,14 @@ volume <0-100>      set host volume
 seek <0-100>        seek to a percentage
 ```
 
+Invalid commands are shown as errors without terminating the watch process.
+
 ## Position updates
 
 Playback position advances locally between host updates, using `TF790_POSITION_INTERVAL_MS`
 (default 500 ms) as the repaint period, and is corrected whenever the host sends a new state. The
 seek bar is repainted only in the region it occupies, which is what keeps dragging responsive on
-this hardware.
+this hardware. The host suppresses unchanged state frames, resynchronizes the playback clock every
+30 seconds, and reacts to MPRIS changes and commands. Client keep-alives run every five seconds;
+a broken link times out after at most 15 seconds of QUIC inactivity. Control JSON is bounded to
+64 KiB and artwork to 2,000,000 compressed bytes, with separate image-decoding limits.

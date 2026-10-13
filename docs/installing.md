@@ -166,6 +166,11 @@ If the screen remains on the boot logo, do not flash again blindly. The flashed 
 is in volatile `/tmp/client.log` and needs a separate diagnostic route if the cardless boot
 fails.
 
+**Remote access is not included.** The permanent image installs neither SSH/Telnet nor the
+optional TCP root-shell server. A working USB or Wi-Fi link is not a shell. Future firmware
+updates need another boot-card update or a separately arranged access/recovery path. The rootfs
+is read-only and the small writable overlay cannot hold the client binary; do not copy it there.
+
 ## Without Nix
 
 The helpers are plain shell and do nothing clever — read them and run them with your own tools:

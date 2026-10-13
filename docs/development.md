@@ -18,6 +18,10 @@ nix run            # or: nix run .#build-arm
 The flake pins Rust and Zig, configures Cargo's ARM compiler and linker, and builds the client
 for `armv7-unknown-linux-musleabihf`. The binary lands in
 `target/armv7-unknown-linux-musleabihf/release/tf790-media-controller`.
+The ARM build disables unwind tables for C dependencies to avoid a Zig/LLVM `ring`
+`.ARM.exidx` relocation failure; Rust unwinding is unchanged. The direct `tiny-skia`
+dependency must match the version used by the stable Iced renderer, even when a newer
+incompatible `tiny-skia` release exists.
 
 `nix develop` gives an interactive shell with the same toolchain, plus `mtools`,
 `squashfs-tools`, `python3`, `curl` and shellcheck — the tools the card and image helpers use.
@@ -38,19 +42,46 @@ The cross-build itself does not verify anything on the panel or against a live h
 The preview modes render the design canvas at 1600×600 and touch no hardware:
 
 ```sh
-cargo run --release -- --preview playing /tmp/playing.ppm
-cargo run --release -- --preview settings /tmp/settings.ppm
-cargo run --release -- --preview playing /tmp/artwork.ppm /path/to/cover.png
+cargo run --release -p media-controller -- --preview playing /tmp/playing.ppm
+cargo run --release -p media-controller -- --preview settings /tmp/settings.ppm
+cargo run --release -p media-controller -- --preview playing /tmp/artwork.ppm /path/to/cover.png
 ```
 
-Modes are `empty`, `playing`, `offline` and `settings`; the optional cover is a PNG. Body text is
-Fira Sans (built into Iced); the bundled fonts are Noto Sans Bold for titles and an icon-font
+Modes are `empty`, `playing`, `offline` and `settings`; the optional cover is a PNG.
+Previews use the same rendering/compositing path as the framebuffer, including the background
+picked from artwork, so they can be used to check panel colours and partial-rendering changes.
+Body text is Fira Sans (built into Iced); the bundled fonts are Noto Sans Bold for titles and an icon-font
 subset (`TF790 Icons`) for the transport and status glyphs. `media-controller/assets/OFL-LICENSE.txt`
 carries the bundled license text.
 
 There are also live modes that talk to a host: `--connect <output.ppm>` renders after the first
 state, and `--watch <output.ppm>` keeps updating the file. Both accept the stdin commands listed
 in [configuration](configuration.md#stdin-commands).
+
+## Validation
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p media-protocol framing::tests
+cargo test -p media-controller --test rendering
+cargo test -p media-controller --test shutdown
+cargo test -p media-controller --bin tf790-media-controller fbdev::tests::tiled_blit_matches_scanout_mapping
+cargo test -p media-host --test end_to_end
+```
+
+These focused checks protect cancellation-safe/size-bounded framing, framebuffer colour and
+incremental repaint correctness (including fractional scale and reconnects), tiled scanout mapping,
+graceful SIGTERM with stdin left open, and real QUIC control/reconnection against a mock MPRIS
+player on a private D-Bus. The host check
+requires `dbus-daemon`; it does not use or change the desktop's players or saved credentials.
+
+The scanout copy uses 16×16 tiles. A native-memory comparison at 1600×600 measured approximately
+0.61 ms/frame versus 1.23 ms/frame for the original strided loop (200 copies, optimized build).
+This is not a TF790 measurement: memory mapping, cache behaviour and ARM code generation still
+need verification on the device. Real touch, backlight ioctls, vendor-layer restoration and visual
+scanout must also be checked on hardware before deployment.
 
 ## Screenshots
 
