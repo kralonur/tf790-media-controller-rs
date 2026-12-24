@@ -20,13 +20,19 @@ brightness.
 | Variable | Meaning |
 |---|---|
 | `TF790_HOST` | the media host, e.g. `quic://192.168.77.2:8765` |
-| `TF790_TOKEN` | the shared token the host prints |
+| `TF790_TOKEN` | the shared token, which the host keeps in `~/.config/tf790/token` |
 | `TF790_QUIC_CERT_SHA256` | the host certificate's **64-character SHA-256 fingerprint of its DER bytes** |
 | `TF790_USB_HOST` / `TF790_WIFI_HOST` | the same host reached over two different links |
 | `TF790_TRANSPORT` | `usb` or `wifi` — which endpoint to start with (default `wifi`) |
 | `TF790_INPUT` | touch device (default `/dev/input/event0`) |
 | `TF790_POWER_INPUT` | power key device (default `/dev/input/event1`) |
 | `TF790_POSITION_INTERVAL_MS` | local position refresh period (default 500, minimum 100) |
+
+The card builder fills in the token and fingerprint by itself. To set the fingerprint by hand:
+
+```sh
+openssl x509 -in ~/.config/tf790/cert.pem -outform DER | sha256sum
+```
 
 The client pins the certificate fingerprint and does not rely on the device clock for validation,
 so a unit with no RTC and a 1970 clock still connects. `MEDIA_HOST`, `MEDIA_TOKEN` and
@@ -127,7 +133,7 @@ files and puts them on a card.
 | `TF790_QUIC_CERT` / `TF790_QUIC_KEY` | certificate and key PEM; generated and stored if unset |
 | `TF790_CONFIG_DIR` | where those files live (default `$XDG_CONFIG_HOME/tf790`) |
 | `TF790_STATE_INTERVAL_MS` | how often players are polled (default 500, minimum 100) |
-| `TF790_FETCH_EXTERNAL_ARTWORK` | set to `1` to allow `http(s)` cover art. Off by default: it is a request to a third party triggered by whatever is playing. `file://` and inline `data:` art always work |
+| `TF790_FETCH_EXTERNAL_ARTWORK` | set to `1` to allow `http(s)` cover art. Off by default: it is a request to a third party triggered by whatever is playing. `file://` and inline `data:` art always work. When a cover cannot be shown, the host logs the reason |
 | `RUST_LOG` | log level for the host (default `info`) |
 
 Cover art is resized to the pixel size the client asks for when it connects — the panel derives
@@ -136,10 +142,17 @@ reads the token and certificate out of `$XDG_CONFIG_HOME/tf790` and puts them on
 
 It reads players over **MPRIS** on your session D-Bus and sets volume through PipeWire's `wpctl`,
 so it runs as your user inside your desktop session. Missing PipeWire or `wpctl` disables volume
-controls, not playback control, and volume availability is retried automatically. Up to eight
-concurrent connections share the same player selection; commands are serialized. Authentication
-has a five-second deadline, including opening the control stream. Anyone with the token can
-control your players, so treat it like a password.
+controls, not playback control, and volume availability is retried automatically. If the session
+bus goes away the host exits with an error, so whatever started it can start it again.
+
+The panel follows whichever player is playing. The player on screen keeps its place while it plays,
+and stays there when it is paused until another one starts. Tapping the player's name switches to
+the next one and keeps it until it quits. `playerctld` is not listed, because it only mirrors
+another player.
+
+Up to eight concurrent connections share the same player selection; commands are serialized.
+Authentication has a five-second deadline, including opening the control stream. Anyone with the
+token can control your players, so treat it like a password.
 
 ## Runtime behaviour
 
@@ -200,5 +213,5 @@ Playback position advances locally between host updates, using `TF790_POSITION_I
 seek bar is repainted only in the region it occupies, which is what keeps dragging responsive on
 this hardware. The host suppresses unchanged state frames, resynchronizes the playback clock every
 30 seconds, and reacts to MPRIS changes and commands. Client keep-alives run every five seconds;
-a broken link times out after at most 15 seconds of QUIC inactivity. Control JSON is bounded to
+a broken link is noticed within 20 seconds. Control JSON is bounded to
 64 KiB and artwork to 2,000,000 compressed bytes, with separate image-decoding limits.

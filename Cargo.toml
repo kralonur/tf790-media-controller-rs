@@ -4,12 +4,12 @@ members = [
     "media-client",
     "media-controller",
     "media-host",
-    "media-model",
     "media-protocol",
 ]
 
 [workspace.dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
+aws-lc-rs = "1.20.0"
 base64 = "0.23.1"
 bytemuck = "1.25.2"
 evdev = "0.13.2"
@@ -18,28 +18,32 @@ iced_renderer = "0.14.0"
 iced_runtime = "0.14.0"
 iced_widget = "0.14.2"
 image = "0.25.10"
-libc = "0.2.190"
-libloading = "0.9.0"
+libc = "0.2.192"
+libloading = "0.9.1"
 percent-encoding = "2.3.2"
 png = "0.18.1"
 quinn = "0.11.12"
-rcgen = "0.14.10"
-ring = "0.17.14"
-rustls = "0.23.45"
-rustls-pemfile = "2.2.0"
-serde = "1.0.229"
-serde_json = "1.0.154"
-# Must match the tiny-skia types exposed by the latest stable Iced renderer (0.14).
-tiny-skia = "0.11.4"
-tokio = "1.53.2"
+rcgen = { version = "0.14.12", default-features = false }
+rustls = "0.23.49"
+serde = "1.0.230"
+serde_json = "1.0.157"
+# Must match the version in vendor/iced_tiny_skia, whose API exposes tiny-skia types.
+tiny-skia = "0.12.0"
+tokio = "1.55.0"
 tokio-util = "0.7.20"
-tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
-ureq = "3.4.2"
-zbus = "5.19.0"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+ureq = "3.6.0"
+zbus = "6.8.0"
 
 # Keep the ARM release binary optimized and compact.
 [profile.release]
 opt-level = 2
 lto = "thin"
 strip = true
+
+# Iced 0.14 still asks for tiny-skia 0.11. This is its unmodified 0.14.1 renderer with only that
+# requirement raised. Iced's development branch replaces this renderer with vello_cpu, so drop the
+# copy, and the direct tiny-skia dependency, when moving to the release after 0.14.
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

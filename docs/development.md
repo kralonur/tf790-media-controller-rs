@@ -18,10 +18,15 @@ nix run            # or: nix run .#build-arm
 The flake pins Rust and Zig, configures Cargo's ARM compiler and linker, and builds the client
 for `armv7-unknown-linux-musleabihf`. The binary lands in
 `target/armv7-unknown-linux-musleabihf/release/tf790-media-controller`.
-The ARM build disables unwind tables for C dependencies to avoid a Zig/LLVM `ring`
-`.ARM.exidx` relocation failure; Rust unwinding is unchanged. The direct `tiny-skia`
-dependency must match the version used by the stable Iced renderer, even when a newer
-incompatible `tiny-skia` release exists.
+The ARM build turns off AWS-LC's CPU-jitter seeding, which slows every start of the client; its
+randomness comes from the kernel. The direct `tiny-skia` dependency must match the version the Iced renderer
+uses. Iced 0.14 asks for 0.11, so `vendor/iced_tiny_skia` holds its unmodified renderer with that
+one requirement raised to 0.12. Iced's development branch replaces this renderer with `vello_cpu`,
+so moving to the release after 0.14 means porting the drawing code in `media-controller/src/app.rs`
+and removing this copy and its `[patch.crates-io]` entry.
+
+To move to a newer Rust, change `rustRelease` in `flake.nix`: the channel, and the hash of that
+channel's manifest. `nix flake update` alone does not change it.
 
 `nix develop` gives an interactive shell with the same toolchain, plus `mtools`,
 `squashfs-tools`, `python3`, `curl` and shellcheck — the tools the card and image helpers use.
@@ -72,10 +77,13 @@ cargo test -p media-host --test end_to_end
 ```
 
 These focused checks protect cancellation-safe/size-bounded framing, framebuffer colour and
-incremental repaint correctness (including fractional scale and reconnects), tiled scanout mapping,
-graceful SIGTERM with stdin left open, and real QUIC control/reconnection against a mock MPRIS
-player on a private D-Bus. The host check
+incremental repaint correctness (including fractional scale, reconnects and slider drags), tiled
+scanout mapping, graceful SIGTERM with stdin left open, and real QUIC control, player selection and
+reconnection against mock MPRIS players on a private D-Bus. The host check
 requires `dbus-daemon`; it does not use or change the desktop's players or saved credentials.
+
+`.github/workflows/ci.yml` runs all of this, shellcheck on `dev/`, and the ARM build with the
+toolchain the flake pins.
 
 The scanout copy uses 16×16 tiles. A native-memory comparison at 1600×600 measured approximately
 0.61 ms/frame versus 1.23 ms/frame for the original strided loop (200 copies, optimized build).

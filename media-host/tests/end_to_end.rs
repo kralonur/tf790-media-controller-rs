@@ -4,12 +4,12 @@ use std::{
     collections::HashMap,
     fs,
     io::{BufRead, BufReader},
-    net::UdpSocket,
-    path::PathBuf,
+    net::{SocketAddr, UdpSocket},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -17,12 +17,18 @@ use std::{
 use anyhow::{Context, Result};
 use media_client::{ConnectionConfig, MediaClient, MediaSession, SessionEvent};
 use media_protocol::{ClientCommand, ServerMessage, StateSnapshot, framing::ALPN_PROTOCOL};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio::time::timeout;
-use zbus::zvariant::{ObjectPath, OwnedValue};
+use zbus::{ObjectPath, OwnedVariant};
 
 // Short deadlines catch wedged authentication/command handling without waiting for QUIC's idle timeout.
 const DEADLINE: Duration = Duration::from_secs(8);
+// The client's 15-second idle timeout restarts on the first keep-alive after the host's last packet,
+// up to five seconds later, so noticing a killed host takes up to twenty. Leave a clear margin.
+const LINK_LOSS_DEADLINE: Duration = Duration::from_secs(30);
 const PLAYER_ID: &str = "org.mpris.MediaPlayer2.tf790_test";
+// Sorts before PLAYER_ID, so following players by name alone would prefer it.
+const IDLE_PLAYER_ID: &str = "org.mpris.MediaPlayer2.idle_test";
 
 struct Processes {
     children: Vec<Child>,
@@ -38,8 +44,13 @@ impl Drop for Processes {
     }
 }
 
+#[derive(Default)]
 struct TestPlayer {
     playing: Arc<AtomicBool>,
+    // Report the unsigned length and plain-string track id that some players use.
+    loose_types: bool,
+    can_seek: bool,
+    seeked_to: Arc<AtomicI64>,
 }
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl TestPlayer {
@@ -48,6 +59,9 @@ impl TestPlayer {
     }
     fn play(&self) {
         self.playing.store(true, Ordering::Relaxed);
+    }
+    fn set_position(&self, _track: ObjectPath<'_>, position: i64) {
+        self.seeked_to.store(position, Ordering::Relaxed);
     }
     #[zbus(property)]
     fn playback_status(&self) -> &str {
@@ -58,19 +72,24 @@ impl TestPlayer {
         }
     }
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
-        HashMap::from([
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
+        let (track_id, length) = if self.loose_types {
             (
-                "xesam:title".into(),
-                zbus::zvariant::Str::from("Test track").into(),
-            ),
+                zbus::Str::from("/test/track").into(),
+                210_000_000_u64.into(),
+            )
+        } else {
             (
-                "mpris:trackid".into(),
                 ObjectPath::try_from("/test/track")
                     .expect("static MPRIS fixture path is valid")
                     .into(),
-            ),
-            ("mpris:length".into(), 210_000_000_i64.into()),
+                210_000_000_i64.into(),
+            )
+        };
+        HashMap::from([
+            ("xesam:title".into(), zbus::Str::from("Test track").into()),
+            ("mpris:trackid".into(), track_id),
+            ("mpris:length".into(), length),
         ])
     }
     #[zbus(property)]
@@ -79,7 +98,7 @@ impl TestPlayer {
     }
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        false
+        self.can_seek
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
@@ -91,7 +110,32 @@ impl TestPlayer {
     }
 }
 
-fn start_host(directory: &PathBuf, bus: &str, address: std::net::SocketAddr) -> Result<Child> {
+fn start_bus() -> Result<(Child, String)> {
+    let mut dbus = Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--print-address=1"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("install dbus-daemon to run the isolated integration check")?;
+    let mut address = String::new();
+    BufReader::new(dbus.stdout.take().context("D-Bus stdout unavailable")?)
+        .read_line(&mut address)?;
+    Ok((dbus, address.trim().to_owned()))
+}
+
+fn client_config(directory: &Path, address: SocketAddr) -> Result<ConnectionConfig> {
+    let certificate = CertificateDer::from_pem_file(directory.join("cert.pem"))?;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate.as_ref());
+    Ok(ConnectionConfig {
+        remote_addr: address,
+        server_name: "tf790-media-host".into(),
+        token: fs::read_to_string(directory.join("token"))?,
+        certificate_sha256: digest.as_ref().try_into()?,
+        artwork_width: 372,
+        artwork_height: 372,
+    })
+}
+
+fn start_host(directory: &Path, bus: &str, address: SocketAddr) -> Result<Child> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_media-host"))
         .env_remove("TF790_TOKEN")
         .env_remove("TF790_QUIC_CERT")
@@ -150,38 +194,26 @@ async fn concurrent_control_errors_and_reconnection() -> Result<()> {
         children: Vec::new(),
         directory: directory.clone(),
     };
-    let mut dbus = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("install dbus-daemon to run the isolated integration check")?;
-    let mut bus = String::new();
-    BufReader::new(dbus.stdout.take().context("D-Bus stdout unavailable")?).read_line(&mut bus)?;
+    let (dbus, bus) = start_bus()?;
     processes.children.push(dbus);
-    let bus = bus.trim();
     let playing = Arc::new(AtomicBool::new(false));
-    let _mock = zbus::connection::Builder::address(bus)?
-        .name(PLAYER_ID)?
-        .serve_at("/org/mpris/MediaPlayer2", TestPlayer { playing })?
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                playing,
+                ..TestPlayer::default()
+            },
+        )
         .build()
         .await?;
     let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
     processes
         .children
-        .push(start_host(&directory, bus, address)?);
-    let pem = fs::read(directory.join("cert.pem"))?;
-    let certificate = rustls_pemfile::certs(&mut pem.as_slice())
-        .next()
-        .context("host generated no certificate")??;
-    let digest = ring::digest::digest(&ring::digest::SHA256, certificate.as_ref());
-    let config = ConnectionConfig {
-        remote_addr: address,
-        server_name: "tf790-media-host".into(),
-        token: fs::read_to_string(directory.join("token"))?,
-        certificate_sha256: digest.as_ref().try_into()?,
-        artwork_width: 372,
-        artwork_height: 372,
-    };
+        .push(start_host(&directory, &bus, address)?);
+    let certificate = CertificateDer::from_pem_file(directory.join("cert.pem"))?;
+    let config = client_config(&directory, address)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -195,7 +227,7 @@ async fn concurrent_control_errors_and_reconnection() -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate)?;
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots)
@@ -290,7 +322,9 @@ async fn concurrent_control_errors_and_reconnection() -> Result<()> {
     host.wait()?;
     loop {
         if matches!(
-            timeout(Duration::from_secs(20), session.receive()).await?,
+            timeout(LINK_LOSS_DEADLINE, session.receive())
+                .await
+                .context("noticing the killed host")?,
             Some(SessionEvent::Disconnected(_))
         ) {
             break;
@@ -298,10 +332,102 @@ async fn concurrent_control_errors_and_reconnection() -> Result<()> {
     }
     processes
         .children
-        .push(start_host(&directory, bus, address)?);
+        .push(start_host(&directory, &bus, address)?);
     wait_session_state(&mut session)
         .await
         .context("reconnected session state")?;
     drop(session);
+    Ok(())
+}
+
+// Real players bend the MPRIS types, and several of them run at once. Neither may cost the panel
+// its seek bar, nor make pausing one player switch the controls to a different, idle one. A lost
+// session bus must stop the host rather than leave it serving a dead desktop.
+#[tokio::test]
+async fn loosely_typed_player_stays_selected_when_paused() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-loose-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let _idle = zbus::connection::Builder::address(bus.as_str())
+        .name(IDLE_PLAYER_ID)
+        .serve_at("/org/mpris/MediaPlayer2", TestPlayer::default())
+        .build()
+        .await?;
+    let seeked_to = Arc::new(AtomicI64::new(0));
+    let _loose = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                playing: Arc::new(AtomicBool::new(true)),
+                loose_types: true,
+                can_seek: true,
+                seeked_to: Arc::clone(&seeked_to),
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut client = MediaClient::connect(client_config(&directory, address)?)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    let player = receive_state(&mut client)
+        .await?
+        .player
+        .context("no player was selected")?;
+    assert_eq!(player.id, PLAYER_ID);
+    assert_eq!(player.duration_us, Some(210_000_000));
+    assert_eq!(player.track_id.as_deref(), Some("/test/track"));
+
+    client
+        .send_command(&ClientCommand::Seek {
+            player_id: PLAYER_ID.into(),
+            track_id: "/test/track".into(),
+            position_us: 60_000_000,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // Any rejection would arrive here as an error message instead of a state.
+    receive_state(&mut client).await.context("after seeking")?;
+    assert_eq!(seeked_to.load(Ordering::Relaxed), 60_000_000);
+
+    client
+        .send_command(&ClientCommand::PlayPause {
+            player_id: PLAYER_ID.into(),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let player = receive_state(&mut client)
+        .await
+        .context("after pausing")?
+        .player
+        .context("the paused player disappeared")?;
+    assert_eq!(
+        (player.id.as_str(), player.status.as_str()),
+        (PLAYER_ID, "Paused")
+    );
+
+    let [dbus, host] = processes.children.as_mut_slice() else {
+        anyhow::bail!("expected the bus and the host");
+    };
+    dbus.kill()?;
+    dbus.wait()?;
+    timeout(DEADLINE, async {
+        while host.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("the host kept running without a session bus")??;
     Ok(())
 }

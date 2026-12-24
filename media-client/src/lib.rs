@@ -26,7 +26,8 @@ pub use session::{MediaSession, SessionEvent};
 
 pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 
-// Detect broken links within fifteen seconds; keep quiet, healthy sessions alive every five.
+// Give up after fifteen seconds without a reply; keep quiet, healthy sessions alive every five. The
+// first unanswered keep-alive restarts the timeout, so a broken link is noticed within twenty.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 // Port zero asks the operating system to allocate an ephemeral local UDP port.
@@ -281,7 +282,7 @@ fn parse_fingerprint(value: &str) -> ClientResult<[u8; 32]> {
 }
 
 fn pinned_client_config(fingerprint: [u8; 32]) -> ClientResult<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedCertVerifier {
         fingerprint,
         provider: Arc::clone(&provider),
@@ -317,7 +318,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let actual = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        let actual = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
         if actual.as_ref() == self.fingerprint {
             Ok(ServerCertVerified::assertion())
         } else {

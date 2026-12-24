@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -21,14 +22,17 @@ use tokio::{
 };
 use tracing::warn;
 use zbus::{
-    Connection, MatchRule, MessageStream, Proxy, message::Type, proxy::CacheProperties,
-    zvariant::OwnedValue,
+    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, message::Type,
+    proxy::CacheProperties,
 };
 
 // Object, interface and bus-name prefix defined by MPRIS 2.
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
+// playerctl's daemon mirrors whichever real player was active last; listing it would show that
+// player twice, the second time under the daemon's name.
+const PLAYER_MIRROR: &str = "org.mpris.MediaPlayer2.playerctld";
 // PipeWire's symbolic default audio sink, resolved by wpctl.
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 // A hung player or volume helper must not hold the control worker indefinitely.
@@ -40,7 +44,7 @@ const PROPERTIES_CHANGED: u8 = 1;
 const SEEKED: u8 = 2;
 const NAMES_CHANGED: u8 = 4;
 // zbus bounds each signal stream to 32 pending messages before applying backpressure.
-const SIGNAL_QUEUE_CAPACITY: usize = 32;
+const SIGNAL_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 #[derive(Default)]
 enum Policy {
@@ -58,7 +62,7 @@ struct BusEvents {
 pub struct Players {
     bus: Connection,
     events: Arc<BusEvents>,
-    _watchers: JoinSet<()>,
+    watchers: JoinSet<()>,
     policy: Policy,
     current: Option<String>,
     names: Option<Vec<String>>,
@@ -80,7 +84,7 @@ pub struct Events {
 
 impl Players {
     pub async fn new() -> Result<Self> {
-        let bus = zbus::connection::Builder::session()?
+        let bus = zbus::connection::Builder::session()
             .method_timeout(CONTROL_TIMEOUT)
             .build()
             .await
@@ -104,10 +108,10 @@ impl Players {
         ] {
             let rule = MatchRule::builder()
                 .msg_type(Type::Signal)
-                .interface(interface)?
-                .member(member)?
-                .path(path)?
-                .build();
+                .interface(interface)
+                .member(member)
+                .path(path)
+                .build()?;
             let mut messages =
                 MessageStream::for_match_rule(rule, &bus, Some(SIGNAL_QUEUE_CAPACITY)).await?;
             let events = Arc::clone(&events);
@@ -123,12 +127,11 @@ impl Players {
                             continue;
                         }
                     } else if flag == PROPERTIES_CHANGED {
-                        let Ok((interface, _, _)) =
-                            message
-                                .body()
-                                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>(
-                                )
-                        else {
+                        let Ok((interface, _, _)) = message.body().deserialize::<(
+                            String,
+                            HashMap<String, OwnedVariant>,
+                            Vec<String>,
+                        )>() else {
                             continue;
                         };
                         if interface != PLAYER_INTERFACE {
@@ -143,7 +146,7 @@ impl Players {
         Ok(Self {
             bus,
             events,
-            _watchers: watchers,
+            watchers,
             policy: Policy::Follow,
             current: None,
             names: None,
@@ -154,8 +157,13 @@ impl Players {
         })
     }
 
-    pub async fn changed(&self) {
-        self.events.wake.notified().await;
+    /// Wait for a player signal. Signal streams only end with the bus connection, which cannot be
+    /// re-established for a desktop session that is gone, so that is an error.
+    pub async fn changed(&mut self) -> Result<()> {
+        tokio::select! {
+            () = self.events.wake.notified() => Ok(()),
+            _ = self.watchers.join_next() => bail!("the session D-Bus connection closed"),
+        }
     }
 
     pub fn take_events(&mut self) -> Events {
@@ -173,11 +181,15 @@ impl Players {
         if matches!(&self.policy, Policy::Chosen(name) if !available.contains(name)) {
             self.policy = Policy::Follow;
         }
+        let mut candidates = match &self.policy {
+            Policy::Chosen(id) => vec![id.clone()],
+            Policy::Follow => available.clone(),
+        };
+        // Ask the player on screen first: it stays selected while it plays, and pausing it must not
+        // hand the controls to another idle player that merely sorts earlier.
+        candidates.sort_by_key(|name| Some(name) != self.current.as_ref());
         let mut chosen = None;
-        for name in &available {
-            if matches!(&self.policy, Policy::Chosen(id) if id != name) {
-                continue;
-            }
+        for name in &candidates {
             // GetAll reads a player's metadata, position and capabilities in one round trip.
             // In particular, Position is never cached: MPRIS does not signal ordinary progress.
             let properties = zbus::fdo::PropertiesProxy::new(&self.bus, name.as_str(), PLAYER_PATH)
@@ -194,7 +206,7 @@ impl Players {
             };
             let metadata = properties
                 .remove("Metadata")
-                .and_then(|value| HashMap::<String, OwnedValue>::try_from(value).ok())
+                .and_then(|value| HashMap::<String, OwnedVariant>::try_from(value).ok())
                 .unwrap_or_default();
             let artists = metadata
                 .get("xesam:artist")
@@ -212,12 +224,7 @@ impl Players {
                     source.hash(&mut hash);
                     format!("{:016x}", hash.finish())
                 }),
-                track_id: metadata
-                    .get("mpris:trackid")
-                    .and_then(|value| {
-                        zbus::zvariant::OwnedObjectPath::try_from(value.try_clone().ok()?).ok()
-                    })
-                    .map(|path| path.to_string()),
+                track_id: track_path(&metadata).map(|path| path.to_string()),
                 duration_us: number(&metadata, "mpris:length"),
                 position_us: number(&properties, "Position"),
                 can_seek: boolean(&properties, "CanSeek"),
@@ -228,7 +235,7 @@ impl Players {
             if chosen.is_none() || playing {
                 chosen = Some((snapshot, art_source));
             }
-            if playing || matches!(self.policy, Policy::Chosen(_)) {
+            if playing {
                 break;
             }
         }
@@ -303,12 +310,9 @@ impl Players {
                 if !proxy.get_property::<bool>("CanSeek").await? {
                     bail!("this player cannot seek");
                 }
-                let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata").await?;
-                let track: zbus::zvariant::OwnedObjectPath = metadata
-                    .get("mpris:trackid")
-                    .context("player has no track id")?
-                    .try_clone()?
-                    .try_into()?;
+                let metadata: HashMap<String, OwnedVariant> =
+                    proxy.get_property("Metadata").await?;
+                let track = track_path(&metadata).context("player has no track id")?;
                 if track_id != track.as_str() {
                     bail!("the track changed; refresh the state");
                 }
@@ -326,9 +330,9 @@ impl Players {
             bail!("the player changed; refresh the state");
         }
         Ok(zbus::proxy::Builder::new(&self.bus)
-            .destination(current)?
-            .path(PLAYER_PATH)?
-            .interface(PLAYER_INTERFACE)?
+            .destination(current)
+            .path(PLAYER_PATH)
+            .interface(PLAYER_INTERFACE)
             .cache_properties(CacheProperties::No)
             .build()
             .await?)
@@ -345,7 +349,7 @@ impl Players {
         let mut names: Vec<String> = names
             .into_iter()
             .map(|name| name.to_string())
-            .filter(|name| name.starts_with(PLAYER_PREFIX))
+            .filter(|name| name.starts_with(PLAYER_PREFIX) && name != PLAYER_MIRROR)
             .collect();
         names.sort();
         self.names = Some(names.clone());
@@ -403,17 +407,30 @@ async fn run_wpctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn string(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     map.get(key)
         .and_then(|value| <&str>::try_from(value).ok())
         .map(str::to_owned)
 }
 
-fn number(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
-    map.get(key).and_then(|value| i64::try_from(value).ok())
+// MPRIS specifies signed microseconds, but some players report unsigned ones.
+fn number(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<i64> {
+    let value = map.get(key)?;
+    i64::try_from(value)
+        .ok()
+        .or_else(|| u64::try_from(value).ok()?.try_into().ok())
 }
 
-fn boolean(map: &HashMap<String, OwnedValue>, key: &str) -> bool {
+// MPRIS specifies an object path, but many players send the same path as a plain string. An id
+// that is no path at all is useless: SetPosition, the only thing it is for, requires a path.
+fn track_path(metadata: &HashMap<String, OwnedVariant>) -> Option<OwnedObjectPath> {
+    let value = metadata.get("mpris:trackid")?;
+    OwnedObjectPath::try_from(value.try_clone().ok()?)
+        .ok()
+        .or_else(|| <&str>::try_from(value).ok()?.try_into().ok())
+}
+
+fn boolean(map: &HashMap<String, OwnedVariant>, key: &str) -> bool {
     map.get(key)
         .and_then(|value| bool::try_from(value).ok())
         .unwrap_or(false)

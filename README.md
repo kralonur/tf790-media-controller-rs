@@ -75,7 +75,6 @@ display was taken over from userspace.
 
 | Crate | What it is |
 |---|---|
-| `media-model` | player and playback state |
 | `media-protocol` | shared client/server JSON messages |
 | `media-client` | QUIC transport, certificate pinning, artwork, reconnecting sessions |
 | `media-controller` | the panel application: the Iced UI, framebuffer output, touch input, previews |

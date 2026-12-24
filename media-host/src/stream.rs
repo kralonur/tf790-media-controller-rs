@@ -1,8 +1,6 @@
 //! Concurrent QUIC sessions backed by one serialized, asynchronous player worker.
 
 use std::{
-    fs::File,
-    io::BufReader,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,6 +13,7 @@ use media_protocol::{
     },
 };
 use quinn::{Connection, RecvStream, SendStream};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -46,21 +45,17 @@ const POSITION_SLACK_US: u64 = 1_000_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn server_config(credentials: &Credentials) -> Result<quinn::ServerConfig> {
-    let certificates = rustls_pemfile::certs(&mut BufReader::new(
-        File::open(&credentials.cert)
-            .with_context(|| format!("cannot read {}", credentials.cert.display()))?,
-    ))
-    .collect::<std::result::Result<Vec<_>, _>>()
-    .context("cannot parse the certificate")?;
+    let certificates = CertificateDer::pem_file_iter(&credentials.cert)
+        .and_then(Iterator::collect::<std::result::Result<Vec<_>, _>>)
+        .with_context(|| format!("cannot read {}", credentials.cert.display()))?;
     if certificates.is_empty() {
         bail!("{} contains no certificates", credentials.cert.display());
     }
-    let key = rustls_pemfile::private_key(&mut BufReader::new(
-        File::open(&credentials.key)
-            .with_context(|| format!("cannot read {}", credentials.key.display()))?,
-    ))?
-    .context("the private key file contains no key")?;
-    let mut tls = rustls::ServerConfig::builder()
+    let key = PrivateKeyDer::from_pem_file(&credentials.key)
+        .with_context(|| format!("cannot read {}", credentials.key.display()))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certificates, key)?;
     tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
@@ -152,7 +147,7 @@ async fn run_players(
         let mut force_sync = false;
         tokio::select! {
             _ = ticks.tick() => {},
-            () = players.changed() => {},
+            result = players.changed() => result?,
             request = commands.recv() => {
                 let Some(request) = request else { return Ok(()); };
                 let result = players.apply(&request.command).await.map_err(|error| error.to_string());
@@ -418,13 +413,15 @@ async fn run_artwork(
         };
         let source = request.source;
         // One fetch per client at a time; newer track requests replace queued obsolete work.
-        let image = tokio::task::spawn_blocking(move || {
-            source
-                .as_deref()
-                .and_then(|url| artwork::fetch(url, width, height).ok())
-        })
-        .await
-        .unwrap_or(None);
+        let image = match source {
+            Some(url) => tokio::task::spawn_blocking(move || artwork::fetch(&url, width, height))
+                .await
+                .map_err(anyhow::Error::from)
+                .flatten()
+                .inspect_err(|error| info!(%error, "no cover art for this track"))
+                .ok(),
+            None => None,
+        };
         if requests.has_changed().unwrap_or(true) {
             continue;
         }

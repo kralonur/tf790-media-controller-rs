@@ -5,16 +5,15 @@ edition = "2024"
 
 [dependencies]
 anyhow = { workspace = true }
+aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 futures-util = { workspace = true }
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
 media-protocol = { path = "../media-protocol" }
 percent-encoding = { workspace = true }
-quinn = { workspace = true, features = ["runtime-tokio", "rustls-ring", "log"] }
-rcgen = { workspace = true }
-ring = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
-rustls-pemfile = { workspace = true }
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tracing = { workspace = true }

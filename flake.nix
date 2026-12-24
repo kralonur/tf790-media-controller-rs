@@ -29,13 +29,20 @@
         let
           pkgs = import nixpkgs { inherit system; };
           rust = fenix.packages.${system};
-          zig = pkgs.zig_0_16;
+          # Named explicitly because fenix's own "stable" trails a new Rust release by days. The hash
+          # is that of https://static.rust-lang.org/dist/channel-rust-<channel>.toml.
+          rustRelease = {
+            channel = "1.101.0";
+            sha256 = "sha256-t1CsQqHaN+T3yycrJ5JtzP14MqXFAuxXBqS7nG4fRB8=";
+          };
+          hostRust = rust.toolchainOf rustRelease;
+          zig = pkgs.zig_0_17;
           toolchain = rust.combine [
-            rust.stable.cargo
-            rust.stable.clippy
-            rust.stable.rustc
-            rust.stable.rustfmt
-            rust.targets.${target}.stable.rust-std
+            hostRust.cargo
+            hostRust.clippy
+            hostRust.rustc
+            hostRust.rustfmt
+            (rust.targets.${target}.toolchainOf rustRelease).rust-std
           ];
 
           mkZigWrapper =
@@ -97,9 +104,9 @@
               export CXX_armv7_unknown_linux_musleabihf=${armCxx}/bin/tf790-arm-cxx
               export AR_armv7_unknown_linux_musleabihf=${armAr}/bin/tf790-arm-ar
               export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=${armCc}/bin/tf790-arm-cc
-              # These C crypto routines do not unwind across Rust FFI. Suppress C unwind
-              # tables to avoid Zig/LLVM's undefined ARM.exidx relocation in ring.
-              export CFLAGS_armv7_unknown_linux_musleabihf="''${CFLAGS_armv7_unknown_linux_musleabihf:-} -fno-unwind-tables -fno-asynchronous-unwind-tables"
+              # AWS-LC would otherwise also seed itself from CPU timing jitter, which delays every
+              # start by about a second under emulation. The kernel's getrandom is enough.
+              export AWS_LC_SYS_NO_JITTER_ENTROPY=1
               export RUSTFLAGS='-C link-self-contained=no -C target-feature=-crt-static -C link-arg=-dynamic'
 
               exec cargo build --locked --release -p media-controller

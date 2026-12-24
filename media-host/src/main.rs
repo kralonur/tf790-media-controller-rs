@@ -27,11 +27,6 @@ fn main() -> Result<()> {
         Some(_) => anyhow::bail!("unknown argument; use --help"),
         None => {}
     }
-    // rustls can end up with more than one crypto provider compiled in; say which one is ours
-    // rather than letting it guess during the first handshake.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("cannot install the ring crypto provider"))?;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
