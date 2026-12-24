@@ -23,7 +23,7 @@ only one that costs you the recorder and the projection stack.
   `Error relocating …: getrandom: symbol not found`. Both helpers ship a loader beside the binary
   and exec through it — **never replace the system loader**, the rest of the firmware links
   against it. Alpine's is MIT-licensed and comes from
-  [`alpine-minirootfs-<ver>-armv7.tar.gz`](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/armv7/)
+  [`alpine-minirootfs-<ver>-armv7.tar.gz`](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/armv7/)
   (`lib/ld-musl-armhf.so.1`, ~540 KB).
 - A network path to the media host: [the USB link](device-access.md#the-pc-side) puts the device
   at `192.168.77.1` and the PC at `192.168.77.2`, which is what the examples assume.
@@ -114,7 +114,7 @@ nix run .#rootfs-image -- --stock stock-rootfs.bin --out new-rootfs.mtd2.img \
 The image is built from **your own** rootfs, so nothing vendor-specific is redistributed and it
 matches your firmware revision. `--drop-vendor-ui` removes the recorder UI and the projection
 libraries — exactly what the vendor's own upgrade payload omits — and it is usually required: the
-vendor tree plus a 9 MB client comes to **13.6 MB** against a 12.4 MB partition, so without it the
+vendor tree plus an 11 MB client comes to **15.6 MB** against a 12.4 MB partition, so without it the
 script stops and prints the numbers instead of producing an image that cannot be written. The Wi-Fi
 client is kept, so a flashed unit joins its network with no card at all
 ([the Wi-Fi link](configuration.md#the-wi-fi-link)).

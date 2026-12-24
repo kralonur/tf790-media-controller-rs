@@ -81,10 +81,15 @@ trap 'rm -rf "$WORK"' EXIT
 ROOT="$WORK/root"
 
 echo "== extracting $STOCK"
-# The device nodes in the image cannot be created without root; that warning is expected and
-# the rest of the extraction is complete.
-unsquashfs -no-progress -ignore-errors -no-exit-code -d "$ROOT" "$STOCK" 2>&1 \
-    | grep -v 'could not create character device' || true
+# The device nodes in the image cannot be created without root, which unsquashfs reports as a
+# non-fatal error (status 2). Any other error means the dump is damaged, and a unit flashed with
+# whatever could still be extracted would not boot.
+status=0
+unsquashfs -no-progress -d "$ROOT" "$STOCK" >/dev/null 2>"$WORK/unsquashfs.log" || status=$?
+if grep -v 'could not create character device' "$WORK/unsquashfs.log" >&2 \
+    || { [ "$status" != 0 ] && [ "$status" != 2 ]; }; then
+    die "$STOCK did not extract cleanly (unsquashfs status $status): take the dump again"
+fi
 
 [ -e "$ROOT/usr/lib/eyesee-mpp/libhwdisplay.so" ] \
     || echo "warning: libhwdisplay.so is missing — the client needs it for the display layer" >&2

@@ -15,8 +15,11 @@ DEFAULT_CLIENT="$REPO/target/armv7-unknown-linux-musleabihf/release/tf790-media-
 
 # The stock musl loader is too old for a binary built today (`getrandom`), so the client is
 # executed through a loader shipped beside it. Alpine's is MIT-licensed.
-ALPINE_VERSION=3.24.2
-LOADER_URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/armv7/alpine-minirootfs-${ALPINE_VERSION}-armv7.tar.gz"
+ALPINE_VERSION=3.25.1
+# From the .sha256 published beside the tarball. The device runs this loader as root, so a changed
+# or truncated download must not reach a card. Update it together with ALPINE_VERSION.
+ALPINE_SHA256=8613f913a130001b88e2477f6c032da5c170eb7854aff9a5f3e25c6225235469
+LOADER_URL="https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/armv7/alpine-minirootfs-${ALPINE_VERSION}-armv7.tar.gz"
 LOADER_PATH_IN_TARBALL=./lib/ld-musl-armhf.so.1
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tf790"
 LOADER_CACHE="$CACHE_DIR/ld-musl-armhf.so.1"
@@ -45,6 +48,13 @@ WIFI_FILE=""
 TRANSPORT="usb"
 
 die() { echo "sd-card: $*" >&2; exit 1; }
+
+# The client only accepts quic://HOST:PORT, and a panel is a poor place to find out about a typo.
+# These values also end up in a file the unit sources as root.
+ENDPOINT_PATTERN='^quic://[][[:alnum:]._:-]+:[0-9]+$'
+check_endpoint() {
+    [[ "$2" =~ $ENDPOINT_PATTERN ]] || die "$1 must look like quic://HOST:PORT, not: $2"
+}
 
 usage() {
     cat <<'EOF'
@@ -112,15 +122,24 @@ done
 
 [ -n "$IMAGE" ] || [ -n "$DEVICE" ] || die "pass --image or --device (try --help)"
 [ -z "$IMAGE" ] || [ -z "$DEVICE" ] || die "pass either --image or --device, not both"
+case "$TRANSPORT" in
+    usb|wifi) ;;
+    *) die "--transport must be usb or wifi, not: $TRANSPORT" ;;
+esac
 if [ -n "$WIFI_FILE" ]; then
     [ -f "$WIFI_FILE" ] || die "wifi file not found: $WIFI_FILE"
-    grep -q '^ssid=' "$WIFI_FILE" || die "$WIFI_FILE has no ssid= line (see --help)"
+    grep -q '^ssid=[^[:cntrl:]]' "$WIFI_FILE" || die "$WIFI_FILE has no ssid=NAME line (see --help)"
+    # wpa_supplicant rejects the whole configuration over a passphrase WPA does not allow.
+    psk=$(tr -d '\r' < "$WIFI_FILE" | sed -n '/^psk=/{s/^psk=//p;q;}')
+    if [ -n "$psk" ] && [[ ! "$psk" =~ ^([[:print:]]{8,63}|[[:xdigit:]]{64})$ ]]; then
+        die "the psk in $WIFI_FILE must be 8 to 63 characters, or 64 hex digits (empty for an open network)"
+    fi
 fi
 
 # The panel is given one fixed address for the host over the LAN, so default to the address this
 # machine would use to reach the network the panel is joining. --wifi-host overrides it.
 if [ -n "$WIFI_FILE" ] && [ -z "$WIFI_HOST" ]; then
-    lan_ip=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    lan_ip=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p') || lan_ip=""
     if [ -n "$lan_ip" ]; then
         WIFI_HOST="quic://$lan_ip:8765"
         echo "== Wi-Fi endpoint: $WIFI_HOST (this PC's LAN address; --wifi-host overrides it)"
@@ -130,18 +149,29 @@ if [ -n "$WIFI_FILE" ] && [ -z "$WIFI_HOST" ]; then
     fi
 fi
 
+check_endpoint --usb-host "$USB_HOST"
+[ -z "$WIFI_HOST" ] || check_endpoint --wifi-host "$WIFI_HOST"
+[ "$TRANSPORT" != wifi ] || [ -n "$WIFI_HOST" ] \
+    || die "--transport wifi needs an endpoint: pass --wifi-host quic://<this-pc>:8765, or --wifi FILE"
+
 # ------------------------------------------------------------------ the loader
 if [ -z "$LOADER" ]; then
     LOADER="$LOADER_CACHE"
-    if [ ! -f "$LOADER" ]; then
+    # The version is recorded beside the loader so that raising ALPINE_VERSION replaces a cached one.
+    if [ ! -f "$LOADER" ] || [ "$(cat "$LOADER.version" 2>/dev/null)" != "$ALPINE_VERSION" ]; then
         echo "== fetching the Alpine musl loader ($ALPINE_VERSION)"
         mkdir -p "$CACHE_DIR"
-        curl -sSL "$LOADER_URL" | tar -xzO "$LOADER_PATH_IN_TARBALL" > "$LOADER.part"
-        [ -s "$LOADER.part" ] || die "the loader was not found in $LOADER_URL"
+        curl -fsSL -o "$LOADER.tar.gz" "$LOADER_URL" || die "cannot download $LOADER_URL"
+        echo "$ALPINE_SHA256  $LOADER.tar.gz" | sha256sum --check --quiet \
+            || die "$LOADER_URL does not match its pinned checksum"
+        tar -xzOf "$LOADER.tar.gz" "$LOADER_PATH_IN_TARBALL" > "$LOADER.part" \
+            || die "the loader was not found in $LOADER_URL"
+        rm -f "$LOADER.tar.gz"
         # The client is *executed* through this loader, so it needs the executable bit: on a card
         # the FAT mount supplies it, but an image keeps whatever mode the file has here.
         chmod 755 "$LOADER.part"
         mv "$LOADER.part" "$LOADER"
+        echo "$ALPINE_VERSION" > "$LOADER.version"
     fi
 fi
 [ -f "$LOADER" ] || die "loader not found: $LOADER"
@@ -218,7 +248,7 @@ fi
 [ -f "$CLIENT" ] || die "client not found: $CLIENT (build it with nix run .#build-arm)"
 [ -x "$CLIENT" ] || die "client is not executable: $CLIENT"
 
-if [ -n "$CERT" ] && [ "${#CERT}" -ne 64 ]; then
+if [ -n "$CERT" ] && [[ ! "$CERT" =~ ^[[:xdigit:]]{64}$ ]]; then
     die "--cert must be the 64-character SHA-256 of the host certificate's DER bytes"
 fi
 
@@ -231,15 +261,7 @@ fi
 
 
 # ------------------------------------------------------------------ the filesystem
-if [ -n "$DEVICE" ]; then
-    TARGET="$DEVICE"
-elif [ -n "$IMAGE" ]; then
-    TARGET="$IMAGE"
-else
-    TARGET=$(mktemp "${TMPDIR:-/tmp}/tf790-card.XXXXXX.img")
-    trap 'rm -f "$TARGET"' EXIT
-fi
-
+TARGET="${DEVICE:-$IMAGE}"
 if [ -z "$DEVICE" ]; then
     echo "== building a ${SIZE_MB} MB card image at $TARGET"
     rm -f "$TARGET"
@@ -267,13 +289,17 @@ trap 'rm -rf "$WORK"' EXIT
     # Back up the current rootfs before this card can change it. On a previously flashed unit
     # the dump is NOT stock; retain the original stock backup separately.
     cat <<'EOF'
+# Each backup gets its final name only once it is complete, so one cut short by a power loss is
+# taken again on the next boot instead of being mistaken for a good one.
 if [ ! -f /mnt/extsd/stock-rootfs.bin ]; then
     echo "backing up the current rootfs (12.4 MB)"
-    if ! dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.bin bs=1024 count=12416; then
+    if ! dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.part bs=1024 count=12416; then
         echo "backup failed; refusing to flash"
-        rm -f /mnt/extsd/stock-rootfs.bin
+        rm -f /mnt/extsd/stock-rootfs.part
         exit 1
     fi
+    sync
+    mv /mnt/extsd/stock-rootfs.part /mnt/extsd/stock-rootfs.bin
     sync
 fi
 if [ "$(wc -c < /mnt/extsd/stock-rootfs.bin)" != 12713984 ]; then
@@ -285,15 +311,24 @@ fi
 # the unit still boots, it just never projects a phone again.
 if [ ! -d /mnt/extsd/keep ]; then
     echo "backing up the projection libraries"
-    mkdir -p /mnt/extsd/keep
+    mkdir -p /mnt/extsd/keep.part
+    complete=1
     for f in /usr/lib/eyesee-mpp/libzlink.so /usr/lib/eyesee-mpp/libzlink-main.so \
              /usr/lib/eyesee-mpp/libzjcarlife.so /usr/lib/eyesee-mpp/libzjAirPlay.so \
              /usr/lib/eyesee-mpp/libzbt-main.so /usr/lib/eyesee-mpp/libAudioStream.so \
              /usr/lib/eyesee-mpp/libAirPlaySupport.so /usr/lib/eyesee-mpp/libAirPlay.so \
              /usr/bin/sdvcam /usr/bin/gocsdk /usr/bin/mdnsd \
              /usr/sbin/wpa_supplicant /usr/sbin/hostapd /usr/sbin/udhcpd; do
-        [ -f "$f" ] && cp "$f" /mnt/extsd/keep/
+        [ -f "$f" ] || continue
+        cp "$f" /mnt/extsd/keep.part/ || complete=0
     done
+    sync
+    if [ "$complete" = 1 ]; then
+        mv /mnt/extsd/keep.part /mnt/extsd/keep
+        sync
+    else
+        echo "projection library backup is incomplete (is the card full?); retrying on the next boot"
+    fi
 fi
 
 EOF
@@ -449,7 +484,8 @@ TF790_TRANSPORT=$TRANSPORT
 TF790_HOST=$USB_HOST
 EOF
 if [ -n "$TOKEN" ]; then
-    echo "TF790_TOKEN=$TOKEN" >> "$WORK/client.env"
+    # The unit sources this file as root, so a token given by hand has to be quoted.
+    echo "TF790_TOKEN=${TOKEN@Q}" >> "$WORK/client.env"
 else
     echo "# TF790_TOKEN=            # start the media host, or set this by hand" >> "$WORK/client.env"
 fi

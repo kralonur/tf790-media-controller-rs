@@ -19,8 +19,8 @@ say() { echo "wifi: $*"; }
 
 if [ -f "$CARD_DIR/wifi.txt" ]; then
     # tr drops a CR from a file edited on Windows; sed takes the first matching line.
-    ssid=$(tr -d '\r' < "$CARD_DIR/wifi.txt" | sed -n 's/^ssid=//p')
-    psk=$(tr -d '\r' < "$CARD_DIR/wifi.txt" | sed -n 's/^psk=//p')
+    ssid=$(tr -d '\r' < "$CARD_DIR/wifi.txt" | sed -n '/^ssid=/{s/^ssid=//p;q;}')
+    psk=$(tr -d '\r' < "$CARD_DIR/wifi.txt" | sed -n '/^psk=/{s/^psk=//p;q;}')
     if [ -n "$ssid" ] && mkdir -p /overlay/tf790 2>/dev/null; then
         {
             echo 'ctrl_interface=/var/run/wpa_supplicant'
