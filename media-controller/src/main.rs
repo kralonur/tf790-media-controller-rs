@@ -663,13 +663,9 @@ async fn render_connection(
                         let mut damage = DamageSet::default();
                         if let Some(app) = current_app.as_mut() {
                             let messages = target.update(app, &events, cursor_for_event);
-                            // A drag repaints the tagged widget under the cursor; section damage
-                            // would repaint the whole column that happens to contain it.
-                            damage.merge(if down && pressed.is_none() {
-                                DamageSet::default()
-                            } else {
-                                message_damage(&messages)
-                            });
+                            // A slider keeps following a finger that has drifted off it, so its
+                            // own damage is needed as well as the widget under the finger.
+                            damage.merge(message_damage(&messages));
                             damage.merge(input_damage());
                             for message in messages {
                                 if !app.is_connected()

@@ -160,6 +160,8 @@ const DAMAGE_ARTWORK: u16 = 1 << 7;
 const DAMAGE_MUTE: u16 = 1 << 8;
 const DAMAGE_SETTINGS: u16 = 1 << 9;
 const DAMAGE_FULL: u16 = 1 << 10;
+// Only the percentage and slider, so dragging does not repaint the whole volume panel.
+const DAMAGE_VOLUME_VALUE: u16 = 1 << 11;
 const BRIGHTNESS_MIN_PERCENT: u32 = 5;
 
 // Semantic redraw reasons only; rectangles come from the current Iced layout.
@@ -240,6 +242,13 @@ impl DamageSet {
             previous.volume,
             current.volume,
         );
+        push_bounds(
+            &mut regions,
+            self,
+            DAMAGE_VOLUME_VALUE,
+            previous.volume_value,
+            current.volume_value,
+        );
         push_bounds(&mut regions, self, DAMAGE_MUTE, previous.mute, current.mute);
         push_bounds(
             &mut regions,
@@ -278,6 +287,7 @@ struct LayoutBounds {
     seek: Option<Rectangle>,
     controls: Option<Rectangle>,
     volume: Option<Rectangle>,
+    volume_value: Option<Rectangle>,
     mute: Option<Rectangle>,
     settings: Option<Rectangle>,
     footer: Option<Rectangle>,
@@ -306,6 +316,8 @@ impl widget::Operation for LayoutBounds {
             self.controls = Some(bounds);
         } else if id == &Id::new("tf790.volume") {
             self.volume = Some(bounds);
+        } else if id == &Id::new("tf790.volume.value") {
+            self.volume_value = Some(bounds);
         } else if id == &Id::new("tf790.mute") {
             self.mute = Some(bounds);
         } else if id == &Id::new("tf790.settings") {
@@ -1236,7 +1248,26 @@ fn shortened(text: &str, max: usize) -> String {
 
 fn time(us: i64) -> String {
     let seconds = (us / 1_000_000).max(0);
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn seek_target_us(duration_us: i64, step: u32) -> i64 {
+    (duration_us as f64 * f64::from(step) / f64::from(SEEK_STEPS)) as i64
+}
+
+// An MPRIS bus name ends in the player's name, which may follow a reverse domain and may itself be
+// followed by an instance: `…MediaPlayer2.io.bassi.Amberol`, `…MediaPlayer2.firefox.instance_1_25`.
+fn player_name(id: &str) -> &str {
+    let name = match id.rsplit_once('.') {
+        Some((name, suffix)) if suffix.starts_with("instance") => name,
+        _ => id,
+    };
+    name.rsplit('.').next().unwrap_or(name)
 }
 
 fn rounded_artwork(
@@ -1452,19 +1483,19 @@ impl App {
         let artist = shortened(artist, 50);
         let album = album.map(|a| shortened(a, 50));
         let duration = player.and_then(|p| p.duration_us).unwrap_or(0).max(0);
-        let position = self.position_us_at(Instant::now());
-        let seek_value = self.seek_draft.unwrap_or_else(|| {
-            if duration > 0 {
-                (position as f64 * 1000.0 / duration as f64) as u32
-            } else {
-                0
-            }
+        // While dragging, show where releasing would land rather than where playback still is.
+        let position = self.seek_draft.map_or_else(
+            || self.position_us_at(Instant::now()),
+            |step| seek_target_us(duration, step),
+        );
+        let seek_value = self.seek_draft.unwrap_or(if duration > 0 {
+            (position as f64 * 1000.0 / duration as f64) as u32
+        } else {
+            0
         });
         let seekable = self.connected
             && player.is_some_and(|p| p.can_seek && duration > 0 && p.track_id.is_some());
-        let player_name = player
-            .map(|p| p.id.rsplit('.').next().unwrap_or("Player"))
-            .unwrap_or("No player");
+        let player_name = player.map_or("No player", |p| player_name(&p.id));
         let connected_color = if self.connected {
             accent_color
         } else {
@@ -2038,7 +2069,7 @@ impl App {
                     })
                 });
                 target.map(|(player_id, track_id, duration, value)| {
-                    let position_us = (duration as f64 * value as f64 / 1000.0) as i64;
+                    let position_us = seek_target_us(duration, value);
                     let at = Instant::now();
                     let previous_anchor = self.position_anchor;
                     self.seek_pending = Some(PendingSeek {
@@ -2118,16 +2149,16 @@ pub fn message_damage(messages: &[Message]) -> DamageSet {
         match message {
             Message::Previous | Message::PlayPause | Message::Next => damage.add(DAMAGE_CONTROLS),
             Message::SeekChanged(_) | Message::SeekReleased => damage.add(DAMAGE_SEEK),
-            Message::VolumeChanged(_) | Message::VolumeReleased => damage.add(DAMAGE_VOLUME),
+            Message::VolumeChanged(_) | Message::VolumeReleased => {
+                damage.add(DAMAGE_VOLUME_VALUE);
+            }
             Message::Mute => damage.add(DAMAGE_MUTE),
             Message::SelectNextPlayer => damage.add(DAMAGE_HEADER),
             Message::ToggleSettings => {
                 damage.add(DAMAGE_SETTINGS | DAMAGE_VOLUME | DAMAGE_CONTROLS | DAMAGE_ARTWORK);
             }
             Message::SelectTransport(_) => damage = DamageSet::full(),
-            Message::BrightnessChanged(_) => {
-                damage.add(DAMAGE_SETTINGS | DAMAGE_FOOTER);
-            }
+            Message::BrightnessChanged(_) => damage.add(DAMAGE_SETTINGS),
         }
     }
     damage

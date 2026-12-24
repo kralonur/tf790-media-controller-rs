@@ -175,15 +175,17 @@ async fn run(
         }
         drop(artwork_tasks);
         drop(client);
-        while commands.try_recv().is_ok() {}
+        // Switching endpoints is not a failure: Connecting follows at once, and a Disconnected
+        // without a reason would erase the UI's own message about the switch.
+        if config_changed {
+            continue;
+        }
         if events
             .send(SessionEvent::Disconnected(reason))
             .await
             .is_err()
+            || !wait_to_retry(&mut config, &mut config_changes).await
         {
-            return;
-        }
-        if !config_changed && !wait_to_retry(&mut config, &mut config_changes).await {
             return;
         }
     }

@@ -4,7 +4,7 @@ use std::io;
 
 use iced_renderer::Renderer;
 use iced_runtime::{
-    core::{Font, Pixels, mouse},
+    core::{Font, Pixels, Point, mouse},
     user_interface,
 };
 use media_controller::app::{
@@ -125,6 +125,50 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
             app.handle(message);
             verify(&app, damage);
         }
+    }
+    Ok(())
+}
+
+// A finger rarely stays inside a 32-pixel slider while dragging it. The slider keeps following the
+// finger, so its repaint must not depend on what the finger happens to be over.
+#[test]
+fn sliders_repaint_when_the_finger_drifts_off() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts()?;
+    let geometry = PanelGeometry::new(1600, 600);
+    let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
+    app.apply_state(snapshot());
+    let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
+    let mut frame = FrameBuffer::new(geometry);
+    // Over the header, away from every slider.
+    let cursor = mouse::Cursor::Available(Point::new(800.0, 40.0));
+    let mut paint = |app: &App, damage| {
+        let _ = draw(
+            app,
+            user_interface::Cache::new(),
+            &mut renderer,
+            &mut frame,
+            &mut |_, _, _, _, _| {},
+            cursor,
+            damage,
+        );
+        frame.pixels().to_vec()
+    };
+    paint(&app, DamageSet::full());
+    for message in [
+        Message::SeekChanged(900),
+        Message::VolumeChanged(10),
+        Message::ToggleSettings,
+        Message::BrightnessChanged(20),
+    ] {
+        let mut damage = media_controller::app::message_damage(std::slice::from_ref(&message));
+        damage.merge(media_controller::app::input_damage());
+        let name = format!("{message:?}");
+        app.handle(message);
+        let incremental = paint(&app, damage);
+        assert!(
+            incremental == paint(&app, DamageSet::full()),
+            "{name} left stale pixels"
+        );
     }
     Ok(())
 }
