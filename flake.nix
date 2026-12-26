@@ -151,18 +151,40 @@
           );
 
           # The host is its own program: it serves players on this machine and knows nothing about
-          # the screen on the other end.
-          mediaHost = pkgs.writeShellApplication {
-            name = "media-host";
-            runtimeInputs = [ toolchain pkgs.stdenv.cc pkgs.pkg-config ];
-            text = ''
-              if [ ! -f "$PWD/Cargo.toml" ]; then
-                echo "media-host: run this from the repository root" >&2
-                exit 1
-              fi
-              exec cargo run --release -p media-host
-            '';
-          };
+          # the screen on the other end. A real package, so that it also runs without a clone and
+          # can be installed.
+          mediaHost =
+            (pkgs.makeRustPlatform {
+              cargo = toolchain;
+              rustc = toolchain;
+            }).buildRustPackage
+              {
+                pname = "media-host";
+                version = "0.1.0";
+                # Only what cargo reads, so that a change to the docs does not rebuild it.
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./Cargo.toml
+                    ./Cargo.lock
+                    ./media-client
+                    ./media-controller
+                    ./media-host
+                    ./media-protocol
+                    ./vendor
+                  ];
+                };
+                cargoLock.lockFile = ./Cargo.lock;
+                cargoBuildFlags = [
+                  "-p"
+                  "media-host"
+                ];
+                # Nixpkgs asks for its own AWS-LC; build the bundled one, which is what the tests use.
+                preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
+                # The tests need a D-Bus daemon and run in CI.
+                doCheck = false;
+                meta.mainProgram = "media-host";
+              };
         in
         {
           inherit sdCard rootfsImage mediaHost;
@@ -222,6 +244,10 @@
           program = "${outputsForSystem.${system}.mediaHost}/bin/media-host";
           meta.description = "Run the media host: clients control the players on this machine";
         };
+      });
+
+      packages = forAllSystems (system: {
+        media-host = outputsForSystem.${system}.mediaHost;
       });
 
       devShells = forAllSystems (system: {

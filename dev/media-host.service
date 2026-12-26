@@ -1,0 +1,13 @@
+# Runs the media host whenever you are logged in. Install it as a user service, not a system one: it
+# needs your session's D-Bus and PipeWire. See docs/start-here.md.
+[Unit]
+Description=TF790 media host
+After=dbus.socket pipewire.service
+
+[Service]
+ExecStart=%h/.local/share/tf790/media-host/bin/media-host
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
