@@ -2,6 +2,7 @@ use std::{
     io::{self, ErrorKind},
     path::PathBuf,
     thread,
+    time::Duration,
 };
 
 use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, SynchronizationCode};
@@ -15,6 +16,8 @@ const INPUT_EVENT_QUEUE_CAPACITY: usize = 1;
 // The TF790 exposes touch on event0 and its AXP2101 power key on event1.
 const DEFAULT_INPUT_PATH: &str = "/dev/input/event0";
 const DEFAULT_POWER_BUTTON_PATH: &str = "/dev/input/event1";
+// How often to look for a device that stopped working; there is no other way to get touch back.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 const POWER_BUTTON_INPUT_ENV: &str = "TF790_POWER_INPUT";
 
 #[derive(Clone, Copy)]
@@ -66,7 +69,7 @@ impl TouchReader {
         })
     }
 
-    fn read_events(&mut self, sender: Sender<InputUpdate>) -> io::Result<()> {
+    fn read_events(&mut self, sender: &Sender<InputUpdate>) -> io::Result<()> {
         let Self {
             device,
             x_range,
@@ -163,7 +166,7 @@ impl PowerButtonReader {
         Ok(Self { device })
     }
 
-    fn read_events(&mut self, sender: Sender<InputUpdate>) -> io::Result<()> {
+    fn read_events(&mut self, sender: &Sender<InputUpdate>) -> io::Result<()> {
         loop {
             for event in self.device.fetch_events()? {
                 // EV_KEY value 1 is a press; ignore release and autorepeat events.
@@ -181,8 +184,37 @@ impl PowerButtonReader {
     }
 }
 
+// Pass a device's events on until the panel stops listening, reopening the device when it fails.
+fn forward<R>(
+    mut reader: Option<R>,
+    open: impl Fn() -> io::Result<R>,
+    read_events: impl Fn(&mut R, &Sender<InputUpdate>) -> io::Result<()>,
+    sender: &Sender<InputUpdate>,
+) {
+    loop {
+        if let Some(mut device) = reader {
+            let Err(error) = read_events(&mut device, sender) else {
+                return;
+            };
+            // Release any exclusive grab before attempting to open the same device again.
+            drop(device);
+            if sender
+                .blocking_send(InputUpdate::Error(error.to_string()))
+                .is_err()
+            {
+                return;
+            }
+        }
+        thread::sleep(REOPEN_INTERVAL);
+        if sender.is_closed() {
+            return;
+        }
+        reader = open().ok();
+    }
+}
+
 pub fn start(width: u32, height: u32) -> io::Result<Receiver<InputUpdate>> {
-    let mut touch_reader = TouchReader::open(width, height)?;
+    let touch_reader = TouchReader::open(width, height)?;
     let power_button_reader = match PowerButtonReader::open() {
         Ok(reader) => Some(reader),
         Err(error) => {
@@ -193,31 +225,31 @@ pub fn start(width: u32, height: u32) -> io::Result<Receiver<InputUpdate>> {
     let (sender, receiver) = mpsc::channel(INPUT_EVENT_QUEUE_CAPACITY);
 
     let touch_sender = sender.clone();
-    let touch_error_sender = sender.clone();
     drop(
         thread::Builder::new()
             .name("tf790-touch".to_owned())
             .spawn(move || {
-                if let Err(error) = touch_reader.read_events(touch_sender) {
-                    let _ = touch_error_sender.blocking_send(InputUpdate::Error(error.to_string()));
-                }
+                forward(
+                    Some(touch_reader),
+                    || TouchReader::open(width, height),
+                    TouchReader::read_events,
+                    &touch_sender,
+                );
             })?,
     );
 
-    if let Some(mut power_button_reader) = power_button_reader {
-        let button_sender = sender.clone();
-        let button_error_sender = sender.clone();
-        drop(
-            thread::Builder::new()
-                .name("tf790-power-button".to_owned())
-                .spawn(move || {
-                    if let Err(error) = power_button_reader.read_events(button_sender) {
-                        let _ = button_error_sender
-                            .blocking_send(InputUpdate::Error(error.to_string()));
-                    }
-                })?,
-        );
-    }
+    drop(
+        thread::Builder::new()
+            .name("tf790-power-button".to_owned())
+            .spawn(move || {
+                forward(
+                    power_button_reader,
+                    PowerButtonReader::open,
+                    PowerButtonReader::read_events,
+                    &sender,
+                );
+            })?,
+    );
 
     Ok(receiver)
 }
