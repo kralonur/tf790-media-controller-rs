@@ -42,7 +42,7 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let Some(paragraph) = paragraph.upgrade() else {
@@ -58,7 +58,8 @@ impl Pipeline {
             position,
             color,
             pixels,
-            clip_mask,
+            None,
+            Some(clip_bounds),
             transformation,
         );
     }
@@ -86,6 +87,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
@@ -147,6 +149,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
@@ -170,6 +173,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
@@ -188,6 +192,7 @@ fn draw(
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip_mask: Option<&tiny_skia::Mask>,
+    clip_bounds: Option<Rectangle>,
     transformation: Transformation,
 ) {
     let position = position * transformation;
@@ -207,12 +212,49 @@ fn draw(
                 font_system,
                 &mut swash,
             ) {
-                let pixmap = tiny_skia::PixmapRef::from_bytes(
-                    buffer,
-                    placement.width,
-                    placement.height,
-                )
-                .expect("Create glyph pixel map");
+                let mut x = physical_glyph.x + placement.left;
+                let mut y = physical_glyph.y - placement.top
+                    + (run.line_y * transformation.scale_factor()).round()
+                        as i32;
+                let (mut width, mut height) =
+                    (placement.width, placement.height);
+                let mut buffer = Cow::Borrowed(buffer);
+
+                // TF790: cut the glyph to the bounds.
+                if let Some(bounds) = clip_bounds {
+                    let left = x.max(bounds.x.round() as i32);
+                    let top = y.max(bounds.y.round() as i32);
+                    let right = (x + width as i32)
+                        .min((bounds.x + bounds.width).round() as i32);
+                    let bottom = (y + height as i32)
+                        .min((bounds.y + bounds.height).round() as i32);
+
+                    if left >= right || top >= bottom {
+                        continue;
+                    }
+
+                    let inside = ((right - left) as u32, (bottom - top) as u32);
+                    if inside != (width, height) {
+                        let stride = width as usize * 4;
+                        let start = (left - x) as usize * 4;
+                        let end = start + inside.0 as usize * 4;
+                        buffer = Cow::Owned(
+                            buffer
+                                .chunks_exact(stride)
+                                .skip((top - y) as usize)
+                                .take(inside.1 as usize)
+                                .flat_map(|row| &row[start..end])
+                                .copied()
+                                .collect(),
+                        );
+                        (x, y) = (left, top);
+                        (width, height) = inside;
+                    }
+                }
+
+                let pixmap =
+                    tiny_skia::PixmapRef::from_bytes(&buffer, width, height)
+                        .expect("Create glyph pixel map");
 
                 let opacity = color.a
                     * glyph
@@ -221,10 +263,8 @@ fn draw(
                         .unwrap_or(1.0);
 
                 pixels.draw_pixmap(
-                    physical_glyph.x + placement.left,
-                    physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
+                    x,
+                    y,
                     pixmap,
                     &tiny_skia::PixmapPaint {
                         opacity,

@@ -348,20 +348,14 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
-
+                // TF790: the paragraph's bounds say nothing about its ink, which can reach out of
+                // them, so clip every glyph. That needs no mask either.
                 self.text_pipeline.draw_paragraph(
                     paragraph,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }

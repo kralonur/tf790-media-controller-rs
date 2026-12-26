@@ -36,14 +36,22 @@ tracing-subscriber = "0.3.24"
 ureq = "3.6.0"
 zbus = "6.8.0"
 
+# The tests draw thousands of frames, which takes minutes without optimization. Overflow checks stay on.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.media-controller]
+opt-level = 1
+
 # Keep the ARM release binary optimized and compact.
 [profile.release]
 opt-level = 2
 lto = "thin"
 strip = true
 
-# Iced 0.14 still asks for tiny-skia 0.11. This is its unmodified 0.14.1 renderer with only that
-# requirement raised. Iced's development branch replaces this renderer with vello_cpu, so drop the
-# copy, and the direct tiny-skia dependency, when moving to the release after 0.14.
+# Iced 0.14 still asks for tiny-skia 0.11. This is its 0.14.1 renderer with that requirement raised,
+# and with text clipped to its area even where letters reach out of their line (marked TF790).
+# Iced's development branch replaces this renderer with vello_cpu, so drop the copy, and the direct
+# tiny-skia dependency, when moving to the release after 0.14.
 [patch.crates-io]
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
