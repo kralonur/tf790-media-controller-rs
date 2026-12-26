@@ -33,7 +33,9 @@ use crate::{
     lyrics::Lyrics,
 };
 
+mod firmware;
 mod players;
+pub use firmware::{FirmwareGesture, FirmwareScreen};
 use players::PlayerPicker;
 
 // Artwork is requested at the panel layout's square cover size.
@@ -528,6 +530,7 @@ impl ClockSettings {
 }
 
 pub struct App {
+    firmware_screen: Option<FirmwareScreen>,
     state: Option<State>,
     labels: TrackLabels,
     lyrics: Option<Lyrics>,
@@ -570,6 +573,7 @@ impl App {
         brightness_available: bool,
     ) -> Self {
         Self {
+            firmware_screen: None,
             state: None,
             labels: TrackLabels::default(),
             lyrics: None,
@@ -1954,7 +1958,7 @@ impl App {
 
     /// Whether the panel shows only the time of day.
     pub fn is_clock(&self) -> bool {
-        self.clock_shown.is_some()
+        self.firmware_screen.is_none() && self.clock_shown.is_some()
     }
 
     /// Somebody is using the panel, or there is news from the PC.
@@ -2091,6 +2095,9 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+        if let Some(screen) = &self.firmware_screen {
+            return screen.view();
+        }
         let canvas = match self.clock_shown {
             Some(minute) => self.clock_view(minute),
             None => self.player_view(),
@@ -2765,6 +2772,9 @@ impl App {
     }
 
     pub fn handle(&mut self, message: Message) -> Option<ClientCommand> {
+        if self.firmware_screen.is_some() {
+            return None;
+        }
         let message = match message {
             Message::ToggleSettings => {
                 self.player_picker = None;

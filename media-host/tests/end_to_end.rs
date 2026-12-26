@@ -26,6 +26,7 @@ use tokio::{io::AsyncReadExt, time::timeout};
 use zbus::{ObjectPath, OwnedVariant};
 
 mod mixed_versions;
+mod update;
 
 // Short deadlines catch wedged authentication/command handling without waiting for QUIC's idle timeout.
 const DEADLINE: Duration = Duration::from_secs(8);

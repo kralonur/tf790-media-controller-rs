@@ -25,8 +25,10 @@ use tokio::io::{AsyncReadExt, BufReader};
 
 mod search;
 mod session;
+mod update;
 
 pub use session::{MediaSession, SessionEvent};
+pub use update::FirmwareUpdate;
 
 pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 
@@ -381,6 +383,8 @@ fn pinned_client_config(fingerprint: [u8; 32]) -> ClientResult<ClientConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
     transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    // The only server-initiated bidirectional stream is an optional update.
+    transport.max_concurrent_bidi_streams(1u32.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

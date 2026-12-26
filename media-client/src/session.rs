@@ -6,7 +6,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::{ArtworkFrame, ClientResult, ConnectionConfig, search::Search};
+use crate::{
+    ArtworkFrame, ClientResult, ConnectionConfig, FirmwareUpdate, search::Search,
+    update::ReadRootfs,
+};
 
 // Retry transient failures after two seconds, without spinning on an unavailable host.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -22,6 +25,7 @@ pub enum SessionEvent {
     Connected,
     State(Box<StateSnapshot>),
     Artwork(ArtworkFrame),
+    Firmware(ClientResult<FirmwareUpdate>),
     /// Timed lyrics for the track in the last state.
     Lyrics(Vec<LyricLine>),
     Error(String),
@@ -62,6 +66,16 @@ pub struct MediaSession {
 
 impl MediaSession {
     pub fn spawn(config: ConnectionConfig) -> Self {
+        Self::start(config, None)
+    }
+
+    /// Only installed touchscreen panels opt in. The callback takes a read-only
+    /// snapshot and is never used to install anything.
+    pub fn updatable(config: ConnectionConfig, read_rootfs: ReadRootfs) -> Self {
+        Self::start(config, Some(read_rootfs))
+    }
+
+    fn start(config: ConnectionConfig, read_rootfs: Option<ReadRootfs>) -> Self {
         let (commands, command_receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let (target, target_receiver) = watch::channel(Target {
             config: config.clone(),
@@ -74,6 +88,7 @@ impl MediaSession {
             target_receiver,
             command_receiver,
             Events { sender, number: 0 },
+            read_rootfs,
         ));
         Self {
             commands,
@@ -142,6 +157,7 @@ async fn run(
     mut targets: watch::Receiver<Target>,
     mut commands: mpsc::Receiver<ClientCommand>,
     mut events: Events,
+    read_rootfs: Option<ReadRootfs>,
 ) {
     let mut search = Search::default();
     loop {
@@ -151,8 +167,10 @@ async fn run(
         // Never replay commands from a dead connection against a newly selected player.
         while commands.try_recv().is_ok() {}
         let attempted = config.clone();
-        let connection =
-            tokio::time::timeout(attempted.connect_timeout, search.connect(attempted, false));
+        let connection = tokio::time::timeout(
+            attempted.connect_timeout,
+            search.connect(attempted, read_rootfs.is_some()),
+        );
         tokio::pin!(connection);
         let mut client = tokio::select! {
             result = &mut connection => match result.unwrap_or_else(|_| {
@@ -203,6 +221,16 @@ async fn run(
                             connected = true;
                             while commands.try_recv().is_ok() {}
                             if events.send(SessionEvent::Connected).await.is_err() { return; }
+                            if let Some(read) = read_rootfs {
+                                let connection = client.connection.clone();
+                                let events = events.clone();
+                                transfers.spawn(async move {
+                                    let result = FirmwareUpdate::receive(&connection, read).await;
+                                    if connection.close_reason().is_none() {
+                                        let _ = events.send(SessionEvent::Firmware(result)).await;
+                                    }
+                                });
+                            }
                         }
                         if events.send(SessionEvent::State(snapshot)).await.is_err() { return; }
                     },

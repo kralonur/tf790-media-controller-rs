@@ -11,7 +11,8 @@ use iced_runtime::{
     user_interface,
 };
 use media_controller::app::{
-    App, ClockSettings, DamageSet, FrameBuffer, Message, PanelGeometry, TransportMode, draw,
+    App, ClockSettings, DamageSet, FirmwareScreen, FrameBuffer, Message, PanelGeometry,
+    TransportMode, draw,
 };
 use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
 
@@ -191,6 +192,20 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
         let damage = app.apply_state(state.clone());
         verify(&app, damage);
         assert!(app.is_clock(), "reconnecting to a paused player is no news");
+        for screen in [
+            FirmwareScreen::Confirm("0123456789abcdef".into()),
+            FirmwareScreen::Writing,
+            FirmwareScreen::Failed,
+            FirmwareScreen::Stopped("Previous firmware restored".into()),
+            FirmwareScreen::Verified,
+        ] {
+            let damage = app.set_firmware_screen(Some(screen));
+            assert!(!app.is_clock());
+            verify(&app, damage);
+        }
+        let damage = app.set_firmware_screen(None);
+        assert!(app.is_clock());
+        verify(&app, damage);
         let damage = app.wake(Instant::now());
         verify(&app, damage);
         state.volume = 75;

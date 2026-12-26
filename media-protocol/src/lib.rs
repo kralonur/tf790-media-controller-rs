@@ -1,5 +1,6 @@
 mod client;
 pub mod discovery;
+pub mod firmware;
 pub mod framing;
 mod server;
 

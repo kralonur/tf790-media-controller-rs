@@ -4,6 +4,8 @@ mod fbdev;
 mod input;
 #[cfg(target_os = "linux")]
 mod layer;
+#[cfg(target_os = "linux")]
+mod ota;
 mod preview;
 mod settings;
 #[cfg(target_os = "linux")]
@@ -30,7 +32,7 @@ use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot
 use settings::SavedSettings;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|players|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev | --verify-copy <source> <copy>";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|players|settings|lyrics|clock|update> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev | --verify-copy <source> <copy>";
 const CONTROL_HELP: &str =
     "commands: toggle, previous, next, shuffle, repeat, lyrics, mute, volume <0-100>, seek <0-100>";
 
@@ -419,6 +421,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "offline" => {
                     app.set_connected(false);
                 }
+                "update" => {
+                    app.set_firmware_screen(Some(media_controller::app::FirmwareScreen::Confirm(
+                        "0123456789abcdef".into(),
+                    )));
+                }
                 "players" => {
                     app.handle(Message::PlayerPage(Some(0)));
                 }
@@ -516,7 +523,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
         return Ok(state);
     }
     let mode = match mode {
-        "offline" | "settings" | "lyrics" => "playing",
+        "offline" | "settings" | "lyrics" | "update" => "playing",
         mode => mode,
     };
     match mode {
@@ -694,7 +701,16 @@ async fn render_connection(
     mut saved: SavedSettings,
     position_interval: Duration,
 ) -> ClientResult<()> {
-    let mut session = endpoints.initial.clone().map(MediaSession::spawn);
+    let mut session = endpoints.initial.clone().map(|config| {
+        #[cfg(target_os = "linux")]
+        if matches!(target, RenderTarget::Framebuffer(_))
+            && input_events.is_some()
+            && std::env::var("TF790_OTA").as_deref() == Ok("1")
+        {
+            return MediaSession::updatable(config, ota::snapshot);
+        }
+        MediaSession::spawn(config)
+    });
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut input_open = watch_updates;
     let mut current_app = Some(initial_app);
@@ -805,6 +821,26 @@ async fn render_connection(
                             pending_artwork = Some(frame);
                         }
                     }
+                }
+                Some(SessionEvent::Firmware(update)) => {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(app), Some(input)) = (current_app.as_mut(), input_events.as_mut()) {
+                        if touch.take().is_some() {
+                            cancel_touch(&mut target, app);
+                        }
+                        cursor = mouse::Cursor::Unavailable;
+                        last_point = None;
+                        waking_touch = false;
+                        tokio::select! {
+                            result = &mut shutdown => { result?; return Ok(()); }
+                            result = ota::prompt(update, app, &mut target, input) => result?,
+                        }
+                        let mut damage = app.set_firmware_screen(None);
+                        damage.merge(app.wake(Instant::now()));
+                        target.render(app, cursor, damage)?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    drop(update);
                 }
                 Some(SessionEvent::Error(error)) => {
                     if let Some(app) = current_app.as_mut() {

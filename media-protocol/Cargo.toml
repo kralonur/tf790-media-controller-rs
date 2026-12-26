@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 futures-util = { workspace = true }
 mdns-sd = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

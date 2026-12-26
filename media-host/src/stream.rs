@@ -19,7 +19,7 @@ use media_protocol::{
 use quinn::{Connection, RecvStream, SendStream};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{Mutex, Notify, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -31,6 +31,7 @@ use super::{
     credentials::Credentials,
     lyrics::{self, Library},
     players::{Players, Poll},
+    update::Offer,
 };
 
 // Bound the complete handshake, first stream and authentication record, not just its last read.
@@ -87,7 +88,7 @@ fn server_config(credentials: &Credentials) -> Result<(quinn::ServerConfig, [u8;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    // Only one bidirectional control stream is part of this protocol; clients never open uni streams.
+    // Clients open only a control stream. The optional update stream is server-initiated.
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
     config.transport_config(Arc::new(transport));
@@ -99,7 +100,12 @@ struct CommandRequest {
     reply: oneshot::Sender<std::result::Result<(), String>>,
 }
 
-pub async fn serve(config: Config, credentials: Credentials, players: Players) -> Result<()> {
+pub async fn serve(
+    config: Config,
+    credentials: Credentials,
+    players: Players,
+    offer: Option<Offer>,
+) -> Result<()> {
     let (server, fingerprint) = server_config(&credentials)?;
     let endpoint = quinn::Endpoint::server(server, config.bind)?;
     let address = endpoint.local_addr()?;
@@ -126,6 +132,9 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
     ));
     let mut clients = JoinSet::new();
     let token: Arc<str> = credentials.token.into();
+    let pending = Arc::new(Mutex::new(
+        offer.map(|offer| (offer, credentials.directory)),
+    ));
     let library = Arc::new(Library::default());
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -140,11 +149,17 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
                 let states = states.clone();
                 let subscribed = Arc::clone(&subscribed);
                 let library = Arc::clone(&library);
+                let pending = Arc::clone(&pending);
                 clients.spawn(async move {
                     let client = timeout(AUTH_TIMEOUT, async {
                         let connection = incoming.await?;
                         Client::connect(connection, &token).await
                     }).await.context("client authentication timed out")??;
+                    // Consume the offer even on failure. A retry requires another --update.
+                    let mut update = JoinSet::new();
+                    if client.ota && let Some((offer, directory)) = pending.lock().await.take() {
+                        update.spawn(offer.run(client.connection.clone(), directory));
+                    }
                     // Subscribe before waking the worker. Wait for a new state rather than
                     // replaying a snapshot that may predate a long stretch with no panels.
                     let updates = states.subscribe();
@@ -228,6 +243,7 @@ struct Client {
     artwork_size: (u32, u32),
     wants_lyrics: bool,
     jpeg: bool,
+    ota: bool,
     // What lyrics were asked for last, and a number that tells its answer from late ones.
     lyrics_track: Option<(PlayerSnapshot, lyrics::Source)>,
     lyrics_number: u64,
@@ -275,6 +291,7 @@ impl Client {
             artwork_size,
             wants_lyrics: auth.lyrics,
             jpeg: auth.jpeg,
+            ota: auth.ota,
             lyrics_track: None,
             lyrics_number: 0,
             sync: Sync::default(),
