@@ -132,6 +132,7 @@
           sdCard = devScript "sd-card" "sd-card.sh" (
             [
               pkgs.mtools
+              pkgs.diffutils
               pkgs.curl
               pkgs.gnutar
               pkgs.openssl
@@ -173,6 +174,7 @@
               pkgs.perl
               pkgs.pkg-config
               pkgs.mtools
+              pkgs.diffutils
               pkgs.squashfs-tools
               pkgs.python3
               pkgs.curl

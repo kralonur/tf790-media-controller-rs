@@ -38,6 +38,8 @@ FIRMWARE=""
 HOST_CONFIG=""
 DEFAULT_HOST_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/tf790"
 HOST_CONFIG_GIVEN=0
+BACKUP_DIR=""
+DISCARD_BACKUP=0
 FORCE_DEVICE=0
 UNPAIRED=0
 TOKEN=""
@@ -61,7 +63,10 @@ usage() {
 usage: sd-card.sh (--image FILE | --device /dev/sdX) [options]
 
   --image FILE        build a card image at FILE (no root needed)
-  --device DEV        format DEV in place (needs root; it is erased)
+  --device DEV        format DEV in place (needs root; it is erased, but a firmware backup on it is
+                      copied to this PC first)
+  --backup-dir DIR    where that copy goes (default: ~/.local/share/tf790/backups)
+  --discard-backup    erase the card even if the backup on it cannot be read or copied
   --size MB           filesystem size for --image (default 128; a card is formatted to its full
                       size). The card also keeps a 12.4 MB backup of your firmware
   --client PATH       ARM client binary (default: the release build)
@@ -107,6 +112,8 @@ while [ $# -gt 0 ]; do
         --loader)    LOADER=${2:?}; shift 2 ;;
         --firmware)  FIRMWARE=${2:?}; shift 2 ;;
         --host-config) HOST_CONFIG=${2:?}; HOST_CONFIG_GIVEN=1; shift 2 ;;
+        --backup-dir) BACKUP_DIR=${2:?}; shift 2 ;;
+        --discard-backup) DISCARD_BACKUP=1; shift ;;
         --force-device) FORCE_DEVICE=1; shift ;;
         --unpaired)  UNPAIRED=1; shift ;;
         --token)     TOKEN=${2:?}; shift 2 ;;
@@ -178,7 +185,7 @@ fi
 [ -f "$LOADER" ] || die "loader not found: $LOADER"
 
 # The media host keeps its credentials in the home directory of the user who started it, and sudo
-# resets HOME, so resolve that directory here — as that user — and pass it to the privileged run.
+# resets HOME, so resolve that directory as that user and pass it to the privileged run.
 # It is passed whether or not it exists, so the message about missing credentials names the
 # directory that user would actually have, not root's.
 if [ "$HOST_CONFIG_GIVEN" = 0 ]; then
@@ -194,9 +201,14 @@ if [ -n "$DEVICE" ]; then
     # carry no removable flag of their own; the disk above them does.
     node=$(basename "$(readlink -f "$DEVICE")")
     disk=/sys/class/block/$node
+    # The unit mounts the whole card, so a filesystem inside a partition would never be found.
+    if [ -e "$disk/partition" ]; then
+        whole=$(basename "$(dirname "$(readlink -f "$disk")")")
+        die "$DEVICE is a partition, and the unit only reads whole cards: use /dev/$whole (this erases all of it)"
+    fi
     [ -f "$disk/removable" ] || disk=$(dirname "$(readlink -f "$disk")")
     if [ "$FORCE_DEVICE" = 0 ] && [ "$(cat "$disk/removable" 2>/dev/null)" != 1 ]; then
-        die "$DEVICE is not removable (${disk##*/}) — pass --force-device if that is deliberate"
+        die "$DEVICE is not removable (${disk##*/}). Pass --force-device if that is deliberate"
     fi
     # Formatting a device that is in use corrupts whatever is on it, so refuse unless nothing on
     # it is mounted. lsblk reports the device and its partitions; an unmounted device is blank.
@@ -208,6 +220,10 @@ if [ -n "$DEVICE" ]; then
         echo "== $DEVICE needs root to format; re-running under sudo"
         escalated=("${ORIGINAL_ARGS[@]}" --loader "$LOADER")
         [ "$HOST_CONFIG_GIVEN" = 1 ] || escalated+=(--host-config "$HOST_CONFIG")
+        # Made here, so that it belongs to this user and is not looked for in root's home.
+        BACKUP_DIR=${BACKUP_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/tf790/backups}
+        mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR"
+        escalated+=(--backup-dir "$BACKUP_DIR")
         exec sudo --preserve-env=PATH,XDG_CACHE_HOME "${BASH_SOURCE[0]}" "${escalated[@]}"
     fi
     if [ "$SIZE_GIVEN" = 0 ]; then
@@ -218,18 +234,21 @@ if [ -n "$DEVICE" ]; then
         [ -n "$sectors" ] || die "cannot read the size of $DEVICE"
         SIZE_MB=$((sectors / 2048))
     fi
-    [ "$SIZE_MB" -ge 64 ] || die "$DEVICE reports ${SIZE_MB} MB and the payload needs 64 MB or more — is the card in the reader?"
+    [ "$SIZE_MB" -ge 64 ] || die "$DEVICE reports ${SIZE_MB} MB and the payload needs 64 MB or more. Is the card in the reader?"
 fi
 
-for tool in mformat mcopy mdir curl tar dd; do
+for tool in mformat mcopy mmd mdir mtype cmp curl tar dd; do
     command -v "$tool" >/dev/null || die "missing tool: $tool (use nix develop, or nix run .#sd-card)"
 done
 
 # The media host owns the token and the certificate, so read them from it unless the caller is
 # giving those values by hand. The fingerprint is derived here: which certificate a client pins is
 # the client's business, not the host's.
+# An unpaired card may be meant for somebody else, so it must not get this PC's credentials.
+[ "$UNPAIRED" = 0 ] || HOST_CONFIG=""
 if [ -z "$TOKEN" ] && [ -n "$HOST_CONFIG" ] && [ -f "$HOST_CONFIG/token" ]; then
-    TOKEN=$(tr -d '\n' < "$HOST_CONFIG/token")
+    # Without the space around it, as the host reads it.
+    TOKEN=$(tr -d '\r\n' < "$HOST_CONFIG/token" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 fi
 if [ -z "$CERT" ] && [ -n "$HOST_CONFIG" ] && [ -f "$HOST_CONFIG/cert.pem" ]; then
     command -v openssl >/dev/null || die "openssl is needed to read the host's certificate"
@@ -243,7 +262,7 @@ elif [ "$UNPAIRED" = 1 ]; then
 else
     # Not a warning: a card with no credentials produces a panel that looks installed and never
     # connects, which is the hardest kind of failure to diagnose from the panel.
-    die "no media host credentials in ${HOST_CONFIG:-$DEFAULT_HOST_CONFIG} — start the host first (nix run .#media-host), or pass --unpaired for a card that shows DISCONNECTED"
+    die "no media host credentials in ${HOST_CONFIG:-$DEFAULT_HOST_CONFIG}. Start the host first (nix run .#media-host), or pass --unpaired for a card that shows DISCONNECTED"
 fi
 
 [ -f "$CLIENT" ] || die "client not found: $CLIENT (build it with nix run .#build-arm)"
@@ -269,7 +288,92 @@ if [ -z "$DEVICE" ]; then
     dd if=/dev/zero of="$TARGET" bs=1M count="$SIZE_MB" status=none
 fi
 
-# mformat writes the filesystem at sector 0 — a superfloppy, which is what S01app mounts.
+# A card that has been in the unit holds the backup of its firmware and of the projection libraries,
+# possibly the only one, and the unit may have been flashed since. So it leaves the card before the
+# card is erased. Each different backup gets its own directory; one that is already here is not
+# copied again.
+#
+# Copy what the listing of the card's root ($2) says is there to the directory $1. Everything that
+# can be read is copied, but the result is a failure if anything could not be. debug1 calls a backup
+# that it could not check stock-rootfs.unchecked.
+copy_backup() {
+    local file files status=0
+    files=$(grep -i '^::/stock-rootfs\.\(bin\|unchecked\)' <<<"$2" | tr -d '\r') || files=""
+    if grep -qi '^::/keep/' <<<"$2"; then
+        files+=$'\n'$(mdir -/ -b -i "$TARGET" ::/keep | tr -d '\r') || status=1
+    fi
+    while read -r file; do
+        case "$file" in ""|*/) continue ;; esac
+        mkdir -p "$1/$(dirname "${file#::/}")" || return 1
+        # mcopy reports success even when the disk it writes to is full, so compare with the card.
+        if ! mcopy -n -i "$TARGET" "$file" "$1/${file#::/}" </dev/null \
+            || ! mtype -i "$TARGET" "$file" </dev/null | cmp -s - "$1/${file#::/}"; then
+            echo "   could not copy ${file#::/}" >&2
+            status=1
+        fi
+    done <<<"$files"
+    sync
+    return "$status"
+}
+save_backup() {
+    local part sum saved start marks listing
+    if listing=$(mdir -b -i "$TARGET" ::/ 2>/dev/null); then
+        grep -qi '^::/\(stock-rootfs\.\(bin\|unchecked\)\|keep/\)' <<<"$listing" || return 0
+    else
+        # A new card has no such filesystem, and neither has one with partitions. But a card made
+        # here carries its label, and if that one cannot be read, neither can the backup on it.
+        start=$(mktemp)
+        dd if="$TARGET" of="$start" bs=512 count=64 status=none \
+            || { rm -f "$start"; die "cannot read $TARGET; it was not erased"; }
+        marks=$(grep -ac TF790 "$start") || marks=0
+        rm -f "$start"
+        [ "$marks" != 0 ] || return 0
+        [ "$DISCARD_BACKUP" = 1 ] \
+            || die "$TARGET is a card made by this script, but not all of its files can be read, so a firmware backup on it would be lost. It was not erased. Repair it (fsck.vfat), or pass --discard-backup"
+        # One damaged directory is enough to get here, so there may still be something to save.
+        listing=$'::/stock-rootfs.bin\n::/keep/'
+    fi
+    BACKUP_DIR=${BACKUP_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/tf790/backups}
+    echo "== this card holds a firmware backup; copying it to $BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR; $TARGET was not erased"
+    part=$(mktemp -d "$BACKUP_DIR/incomplete.XXXXXX") \
+        || die "cannot write to $BACKUP_DIR; $TARGET was not erased"
+    if ! copy_backup "$part" "$listing"; then
+        if [ "$DISCARD_BACKUP" = 0 ]; then
+            rm -rf "$part"
+            die "could not copy the whole backup; $TARGET was not erased. Check that $BACKUP_DIR has room, or copy stock-rootfs.bin and keep off the card by hand. If the card is damaged and you can do without the backup, pass --discard-backup"
+        fi
+        find "$part" -depth -empty -delete
+        if [ -d "$part" ]; then
+            chmod 755 "$part"
+            [ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$part"
+            echo "   the backup is damaged; what could be read is in $part"
+        else
+            echo "   nothing of the backup could be read"
+        fi
+        return 0
+    fi
+    # An empty directory called keep is no backup.
+    ! rmdir "$part" 2>/dev/null || return 0
+    sum=$(cd "$part" && find . -type f -exec md5sum {} + | LC_ALL=C sort | md5sum)
+    sum=${sum:0:8}
+    for saved in "$BACKUP_DIR"/*-"$sum"; do
+        # Not by its name alone: files may have been taken out of it since.
+        diff -r "$part" "$saved" >/dev/null 2>&1 || continue
+        rm -rf "$part"
+        echo "   already saved as $saved"
+        return 0
+    done
+    saved="$BACKUP_DIR/$(date +%Y-%m-%d)-$sum"
+    [ ! -e "$saved" ] || saved="$BACKUP_DIR/$(date +%Y-%m-%d-%H%M%S)-$sum"
+    chmod 755 "$part"
+    [ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$part"
+    mv "$part" "$saved" || die "could not name the backup $saved; $TARGET was not erased"
+    echo "   saved as $saved"
+}
+[ -z "$DEVICE" ] || save_backup
+
+# mformat writes the filesystem at sector 0, the superfloppy layout S01app mounts.
 # -T is the size in 512-byte sectors.
 echo "== formatting ${SIZE_MB} MB of FAT32 on $TARGET"
 mformat -i "$TARGET" -F -v TF790 -T $((SIZE_MB * 2048))
