@@ -122,7 +122,7 @@
               text = ''
                 target="''${PWD}/dev/${script}"
                 if [ ! -x "$target" ]; then
-                  echo "${name}: run this from the repository root — looked for $target" >&2
+                  echo "${name}: run this from the repository root (looked for $target)" >&2
                   exit 1
                 fi
                 exec "$target" "$@"
@@ -140,7 +140,15 @@
             # `ip route get` is how --wifi works out this PC's LAN address for the panel.
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.iproute2 ]
           );
-          rootfsImage = devScript "rootfs-image" "mkrootfs-image.sh" [ pkgs.squashfs-tools ];
+          rootfsImage = devScript "rootfs-image" "mkrootfs-image.sh" (
+            [
+              pkgs.squashfs-tools
+              pkgs.curl
+              pkgs.gnutar
+              pkgs.gzip
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.qemu-user ]
+          );
 
           # The host is its own program: it serves players on this machine and knows nothing about
           # the screen on the other end.

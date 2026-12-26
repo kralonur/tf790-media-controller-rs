@@ -3,8 +3,8 @@
 #
 # The card is a FAT32 superfloppy (no partition table): the vendor's S01app mounts the whole
 # device and executes /mnt/extsd/debug1 as root at boot, and /mnt/extsd/sdvcam *instead of* the
-# vendor UI. Nothing here touches flash unless --firmware is given, which puts a rootfs image on
-# the card for the device to write itself.
+# vendor UI. The launcher can save settings in the overlay. Only --firmware puts a rootfs
+# image on the card for the device to write itself.
 #
 # Needs mtools and curl (both come from `nix develop`, or `nix run .#sd-card`).
 set -euo pipefail
@@ -12,17 +12,6 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$SCRIPT_DIR/.." && pwd)
 DEFAULT_CLIENT="$REPO/target/armv7-unknown-linux-musleabihf/release/tf790-media-controller"
-
-# The stock musl loader is too old for a binary built today (`getrandom`), so the client is
-# executed through a loader shipped beside it. Alpine's is MIT-licensed.
-ALPINE_VERSION=3.25.1
-# From the .sha256 published beside the tarball. The device runs this loader as root, so a changed
-# or truncated download must not reach a card. Update it together with ALPINE_VERSION.
-ALPINE_SHA256=8613f913a130001b88e2477f6c032da5c170eb7854aff9a5f3e25c6225235469
-LOADER_URL="https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/armv7/alpine-minirootfs-${ALPINE_VERSION}-armv7.tar.gz"
-LOADER_PATH_IN_TARBALL=./lib/ld-musl-armhf.so.1
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tf790"
-LOADER_CACHE="$CACHE_DIR/ld-musl-armhf.so.1"
 
 # mtd2: 0x00324000-0x00f44000. A rootfs image has to be exactly this size.
 ROOTFS_CAPACITY=12713984
@@ -47,9 +36,14 @@ CERT=""
 USB_HOST="quic://192.168.77.2:8765"
 WIFI_HOST=""
 WIFI_FILE=""
+FONTS=()
 TRANSPORT="usb"
 
 die() { echo "sd-card: $*" >&2; exit 1; }
+# shellcheck source=dev/fonts.sh
+. "$SCRIPT_DIR/fonts.sh"
+# shellcheck source=dev/loader.sh
+. "$SCRIPT_DIR/loader.sh"
 
 # The client only accepts quic://HOST:PORT, and a panel is a poor place to find out about a typo.
 # These values also end up in a file the unit sources as root.
@@ -85,19 +79,23 @@ usage: sd-card.sh (--image FILE | --device /dev/sdX) [options]
   --cert SHA256       host certificate fingerprint (64 hex characters)
   --usb-host URL      media host over the USB link (default quic://192.168.77.2:8765)
   --wifi-host URL     media host over the LAN (default: this PC's LAN address when --wifi is
-                      used, otherwise none)
+                      used, otherwise keep the unit's saved endpoint)
   --wifi FILE         put Wi-Fi credentials on the card as wifi.txt, so the panel joins that
                       network and remembers it: ssid=NAME and psk=PASSWORD, one per line. Also
                       records this PC's LAN address as the panel's Wi-Fi endpoint
-  --transport usb|wifi  which endpoint to start with (default usb)
+  --transport usb|wifi  which endpoint to try first (default usb); the panel moves to the other one
+                      by itself when this one does not answer
+  --font FILE         font for titles the panel cannot show otherwise, such as Japanese or Arabic
+                      (.ttf, .otf or .ttc; may be repeated)
 
 On the first boot the card backs up the currently installed firmware and the licensed
 projection libraries. On a previously flashed unit, that is NOT the stock firmware.
 
 The card always gets debug1 (the USB link), sdvcam (the launcher), client, loader,
-client.env and wifi.sh (Wi-Fi setup) — short names, because FAT 8.3 is what the vendor's own
-hooks use. A wifi.txt beside them (ssid=NAME, psk=PASSWORD) is remembered on the unit. Without
---firmware the unit boots into the client and nothing is written to flash.
+client.env and wifi.sh (Wi-Fi setup). These names follow the vendor's FAT 8.3 convention.
+The unit remembers the network in wifi.txt (ssid=NAME, psk=PASSWORD). Without
+--firmware the client runs from the card; settings can persist in the overlay, but
+the vendor root filesystem is not replaced.
 EOF
 }
 
@@ -121,6 +119,7 @@ while [ $# -gt 0 ]; do
         --usb-host)  USB_HOST=${2:?}; shift 2 ;;
         --wifi-host) WIFI_HOST=${2:?}; shift 2 ;;
         --wifi)      WIFI_FILE=${2:?}; shift 2 ;;
+        --font)      FONTS+=("${2:?}"); shift 2 ;;
         --transport) TRANSPORT=${2:?}; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *)           die "unknown argument: $1 (try --help)" ;;
@@ -133,6 +132,7 @@ case "$TRANSPORT" in
     usb|wifi) ;;
     *) die "--transport must be usb or wifi, not: $TRANSPORT" ;;
 esac
+check_fonts "${FONTS[@]}"
 if [ -n "$WIFI_FILE" ]; then
     [ -f "$WIFI_FILE" ] || die "wifi file not found: $WIFI_FILE"
     # Windows may put a byte order mark in front of the first line, which the unit skips too.
@@ -164,23 +164,8 @@ check_endpoint --usb-host "$USB_HOST"
 
 # ------------------------------------------------------------------ the loader
 if [ -z "$LOADER" ]; then
+    fetch_loader
     LOADER="$LOADER_CACHE"
-    # The version is recorded beside the loader so that raising ALPINE_VERSION replaces a cached one.
-    if [ ! -f "$LOADER" ] || [ "$(cat "$LOADER.version" 2>/dev/null)" != "$ALPINE_VERSION" ]; then
-        echo "== fetching the Alpine musl loader ($ALPINE_VERSION)"
-        mkdir -p "$CACHE_DIR"
-        curl -fsSL -o "$LOADER.tar.gz" "$LOADER_URL" || die "cannot download $LOADER_URL"
-        echo "$ALPINE_SHA256  $LOADER.tar.gz" | sha256sum --check --quiet \
-            || die "$LOADER_URL does not match its pinned checksum"
-        tar -xzOf "$LOADER.tar.gz" "$LOADER_PATH_IN_TARBALL" > "$LOADER.part" \
-            || die "the loader was not found in $LOADER_URL"
-        rm -f "$LOADER.tar.gz"
-        # The client is *executed* through this loader, so it needs the executable bit: on a card
-        # the FAT mount supplies it, but an image keeps whatever mode the file has here.
-        chmod 755 "$LOADER.part"
-        mv "$LOADER.part" "$LOADER"
-        echo "$ALPINE_VERSION" > "$LOADER.version"
-    fi
 fi
 [ -f "$LOADER" ] || die "loader not found: $LOADER"
 
@@ -579,7 +564,17 @@ export LD_LIBRARY_PATH=/usr/lib/eyesee-mpp:/usr/lib:/lib
 # DISCONNECTED. These are placeholders that cannot reach anything, and client.env overrides them.
 export TF790_HOST=quic://127.0.0.1:8765
 export TF790_TOKEN=unpaired
-export TF790_QUIC_CERT_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+empty_pin=0000000000000000000000000000000000000000000000000000000000000000
+export TF790_QUIC_CERT_SHA256=$empty_pin
+unset TF790_WIFI_HOST
+# Keep the panel's display settings on the unit's writable partition.
+mkdir -p /overlay/tf790 2>/dev/null
+export TF790_BRIGHTNESS_FILE=/overlay/tf790/brightness
+export TF790_CLOCK_FILE=/overlay/tf790/clock-minutes
+# Titles in scripts that the client's own fonts lack: the fonts given to the builder, or else the one
+# font the firmware has, which knows a little Arabic, Hebrew, Thai and Japanese.
+export TF790_FONT_DIR=/mnt/extsd/fonts
+[ -d "$TF790_FONT_DIR" ] || export TF790_FONT_DIR=/data/res/font
 # Sourcing does NOT export; the client reads its settings from the environment.
 if [ -r /mnt/extsd/client.env ]; then
     set -a
@@ -587,28 +582,72 @@ if [ -r /mnt/extsd/client.env ]; then
     set +a
 fi
 
+# A card session must never race debug1 for the rootfs or take a pending OTA offer.
+unset TF790_OTA
+
+# Read only the endpoint from the flashed unit, never source its old settings. A card with
+# its own endpoint wins. Match the builder's ENDPOINT_PATTERN and check the port range.
+inherited_wifi=""
+if [ -z "$TF790_WIFI_HOST" ] && [ -r /etc/tf790.env ]; then
+    saved_wifi=$(grep -E '^TF790_WIFI_HOST=quic://[][[:alnum:]._:-]+:[0-9]+$' /etc/tf790.env | tail -n 1)
+    port=${saved_wifi##*:}
+    if [ -n "$port" ] && [ "$port" -gt 0 ] && [ "$port" -le 65535 ]; then
+        inherited_wifi=$saved_wifi
+        export TF790_WIFI_HOST="${saved_wifi#TF790_WIFI_HOST=}"
+    fi
+fi
+
 # The card's settings are written to the unit, so a token, certificate or address change is a card
 # boot rather than a reflash. In a flashed unit /overlay/upperdir shadows the image's
 # /etc/tf790.env; on stock firmware nothing reads it and it is simply kept for later.
-if [ -r /mnt/extsd/client.env ] && mkdir -p /overlay/upperdir/etc 2>/dev/null; then
-    cat /mnt/extsd/client.env > /overlay/upperdir/etc/tf790.env \
-        && chmod 600 /overlay/upperdir/etc/tf790.env \
-        && echo "settings: written to the unit"
+# Only a change is written, and it is renamed into place: a unit that loses power halfway through
+# must not be left with half a token.
+SAVED=/overlay/upperdir/etc/tf790.env
+# Incomplete pairing cards must not displace the working credentials.
+paired() {
+    case "$TF790_TOKEN" in
+        unpaired|*[[:cntrl:]]*) return 1 ;;
+        *[![:space:]]*) ;;
+        *) return 1 ;;
+    esac
+    case "$TF790_QUIC_CERT_SHA256" in "$empty_pin"|*[![:xdigit:]]*) return 1 ;; esac
+    [ "${#TF790_QUIC_CERT_SHA256}" -eq 64 ]
+}
+# Keep the card's settings (including manual changes such as TF790_FIND_HOST=0).
+# Only the validated Wi-Fi endpoint can come from the old settings.
+settings() {
+    card=$(cat /mnt/extsd/client.env) || return 1
+    printf '%s\n' "$card"
+    [ -z "$inherited_wifi" ] || printf '%s\n' "$inherited_wifi"
+}
+if paired && updated=$(settings) && [ "$updated" != "$(cat "$SAVED" 2>/dev/null)" ] \
+    && mkdir -p /overlay/upperdir/etc 2>/dev/null; then
+    if (umask 077 && printf '%s\n' "$updated" > "$SAVED.new") && sync && mv "$SAVED.new" "$SAVED"; then
+        sync
+        echo "settings: written to the unit"
+    else
+        rm -f "$SAVED.new"
+        echo "settings: could not be written to the unit"
+    fi
 fi
 
-# Wi-Fi, from wifi.txt on this card or from what the unit already remembers. Never fatal: the
-# panel has to come up even when the network does not.
-[ -x /mnt/extsd/wifi.sh ] && /mnt/extsd/wifi.sh /mnt/extsd
+# Wi-Fi, from wifi.txt on this card or from what the unit already remembers. In the background,
+# because joining a network can take half a minute and the client reconnects by itself.
+[ -x /mnt/extsd/wifi.sh ] && /mnt/extsd/wifi.sh /mnt/extsd &
 
 # The display comes up as part of the boot, so the first attempt can arrive before the
 # framebuffer or the touch device exists. Try a few times before giving up on the card.
+uptime_s() { read -r up _ < /proc/uptime; echo "${up%.*}"; }
 attempt=0
 while [ "$attempt" -lt 5 ]; do
     attempt=$((attempt + 1))
+    started=$(uptime_s)
     /mnt/extsd/loader /mnt/extsd/client --watch-fbdev
     status=$?
     echo "attempt $attempt: client exited with status $status"
     [ "$status" -eq 0 ] && break
+    # One that ran for a minute did start, so a crash after that is not a failed attempt.
+    [ $(($(uptime_s) - started)) -lt 60 ] || attempt=0
     sleep 3
 done
 
@@ -650,6 +689,15 @@ mcopy -i "$TARGET" -o "$SCRIPT_DIR/tf790-wifi.sh" ::wifi.sh
 [ -z "$WIFI_FILE" ] || mcopy -i "$TARGET" -o "$WIFI_FILE" ::wifi.txt
 mcopy -i "$TARGET" -o "$CLIENT"          ::client
 mcopy -i "$TARGET" -o "$LOADER"          ::loader
+if [ "${#FONTS[@]}" -gt 0 ]; then
+    mmd -i "$TARGET" ::fonts
+    # Numbered, because the names on this card are kept to 8.3.
+    n=0
+    for font in "${FONTS[@]}"; do
+        n=$((n + 1))
+        mcopy -i "$TARGET" -o "$font" "::fonts/$n.${font##*.}"
+    done
+fi
 if [ -n "$FIRMWARE" ]; then
     echo "== copying the rootfs image (this is the slow part)"
     mcopy -i "$TARGET" -o "$FIRMWARE"    ::newroot.img
