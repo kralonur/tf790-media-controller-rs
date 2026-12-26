@@ -10,7 +10,7 @@ use iced_runtime::{
 use media_controller::app::{
     App, DamageSet, FrameBuffer, Message, PanelGeometry, TransportMode, draw,
 };
-use media_protocol::{PlayerSnapshot, StateSnapshot};
+use media_protocol::{PlayerSnapshot, Repeat, StateSnapshot};
 
 fn snapshot() -> StateSnapshot {
     StateSnapshot {
@@ -27,12 +27,15 @@ fn snapshot() -> StateSnapshot {
             can_seek: true,
             can_next: true,
             can_previous: true,
+            shuffle: Some(true),
+            repeat: Some(Repeat::Off),
         }),
         players: vec!["test.player".into()],
         volume: 50,
         muted: false,
         volume_available: true,
         position_sync: false,
+        clock: None,
     }
 }
 

@@ -586,6 +586,12 @@ async fn loosely_typed_player_stays_selected_when_paused() -> Result<()> {
         (PLAYER_ID, "Paused")
     );
 
+    // A seek on the PC while paused. Some players change Position without signalling Seeked.
+    position.store(61_000_000, Ordering::Relaxed);
+    let state = receive_state(&mut client).await.context("paused seek")?;
+    assert!(state.position_sync);
+    assert_eq!(state.player.and_then(|p| p.position_us), Some(61_000_000));
+
     let [dbus, host] = processes.children.as_mut_slice() else {
         anyhow::bail!("expected the bus and the host");
     };
@@ -1045,6 +1051,44 @@ async fn missing_selected_player_falls_back_in_the_same_poll() -> Result<()> {
         "the next tap would select the missing player again"
     );
     assert_eq!(current(fallback).as_deref(), Some(PLAYER_ID));
+    Ok(())
+}
+
+// A player that takes no commands must not get buttons that do nothing.
+#[tokio::test]
+async fn read_only_player_offers_no_options() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-readonly-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                repeat: "None".into(),
+                read_only: true,
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut client = MediaClient::connect(client_config(&directory, address)?)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let player = receive_state(&mut client)
+        .await?
+        .player
+        .context("no player was selected")?;
+    assert_eq!((player.shuffle, player.repeat), (None, None));
     Ok(())
 }
 

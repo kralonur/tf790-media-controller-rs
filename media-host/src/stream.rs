@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::digest::{SHA256, digest};
 use media_protocol::{
-    ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot,
+    ArtworkHeader, AuthRequest, ClientCommand, HostClock, ServerMessage, StateSnapshot,
     discovery::Discovery,
     framing::{
         ALPN_PROTOCOL, HOST_STOPPED, JsonReader, MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION,
@@ -313,9 +313,10 @@ impl Client {
         poll: &Poll,
         artwork: &watch::Sender<Option<ArtworkRequest>>,
     ) -> Result<()> {
-        let Some(state) = self.sync.decide(&poll.state, Instant::now()) else {
+        let Some(mut state) = self.sync.decide(&poll.state, Instant::now()) else {
             return Ok(());
         };
+        state.clock = Some(clock());
         self.send_frame(&ServerMessage::State(Box::new(state.clone())))
             .await?;
         let key = art_key(&state);
@@ -349,6 +350,16 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.connection
             .close(quinn::VarInt::from_u32(0), b"session ended");
+    }
+}
+
+// Every state carries the time: one is sent at least every thirty seconds, which also covers a
+// computer that was suspended or moved to another time zone.
+fn clock() -> HostClock {
+    let now = chrono::Local::now();
+    HostClock {
+        unix_ms: now.timestamp_millis(),
+        utc_offset_s: now.offset().local_minus_utc(),
     }
 }
 

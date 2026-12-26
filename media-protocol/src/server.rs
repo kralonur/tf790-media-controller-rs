@@ -7,6 +7,21 @@ pub enum ServerMessage {
     Error { message: String },
 }
 
+/// The host's local time when the message was sent. The panel has no clock of its own.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostClock {
+    pub unix_ms: i64,
+    pub utc_offset_s: i32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    Off,
+    Track,
+    Playlist,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ArtworkHeader {
@@ -23,6 +38,8 @@ pub struct StateSnapshot {
     pub volume_available: bool,
     #[serde(default)]
     pub position_sync: bool,
+    #[serde(default)]
+    pub clock: Option<HostClock>,
 }
 
 fn volume_available_by_default() -> bool {
@@ -50,6 +67,8 @@ impl StateSnapshot {
                         && a.can_seek == b.can_seek
                         && a.can_next == b.can_next
                         && a.can_previous == b.can_previous
+                        && a.shuffle == b.shuffle
+                        && a.repeat == b.repeat
                 }
                 _ => false,
             }
@@ -60,20 +79,18 @@ impl StateSnapshot {
         match (&self.player, &other.player) {
             (None, None) => false,
             (Some(a), Some(b)) => {
-                a.id != b.id
+                !a.same_track(b)
                     || a.status != b.status
-                    || a.title != b.title
-                    || a.artist != b.artist
-                    || a.track_id != b.track_id
-                    || a.duration_us != b.duration_us
                     || a.position_us.is_some() != b.position_us.is_some()
+                    // A paused position cannot drift. Some players seek without sending Seeked.
+                    || (a.status != "Playing" && a.position_us != b.position_us)
             }
             _ => true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlayerSnapshot {
     pub id: String,
     pub status: String,
@@ -90,4 +107,22 @@ pub struct PlayerSnapshot {
     pub can_seek: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    /// `None` when the player has no such setting, or the host is too old to report it.
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    #[serde(default)]
+    pub repeat: Option<Repeat>,
+}
+
+impl PlayerSnapshot {
+    /// Whether both describe the same track, so that what was found for one, such as its lyrics,
+    /// also belongs to the other.
+    pub fn same_track(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.track_id == other.track_id
+            && self.duration_us == other.duration_us
+    }
 }

@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use media_protocol::{ClientCommand, PlayerSnapshot, StateSnapshot};
+use media_protocol::{ClientCommand, PlayerSnapshot, Repeat, StateSnapshot};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -278,6 +278,11 @@ impl Players {
                 .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
                 .unwrap_or_default();
             let art_source = string(&metadata, "mpris:artUrl");
+            // Both settings are optional in MPRIS, and useless in a player that takes no commands.
+            let controllable = properties
+                .get("CanControl")
+                .and_then(|value| bool::try_from(value).ok())
+                .unwrap_or(true);
             let snapshot = PlayerSnapshot {
                 id: name.clone(),
                 status: string(&properties, "PlaybackStatus").unwrap_or_default(),
@@ -297,6 +302,18 @@ impl Players {
                 can_seek: boolean(&properties, "CanSeek"),
                 can_next: boolean(&properties, "CanGoNext"),
                 can_previous: boolean(&properties, "CanGoPrevious"),
+                shuffle: properties
+                    .get("Shuffle")
+                    .filter(|_| controllable)
+                    .and_then(|value| bool::try_from(value).ok()),
+                repeat: string(&properties, "LoopStatus")
+                    .filter(|_| controllable)
+                    .and_then(|status| match status.as_str() {
+                        "None" => Some(Repeat::Off),
+                        "Track" => Some(Repeat::Track),
+                        "Playlist" => Some(Repeat::Playlist),
+                        _ => None,
+                    }),
             };
             let playing = snapshot.status == "Playing";
             if chosen.is_none() || playing {
@@ -326,6 +343,7 @@ impl Players {
                 muted: self.muted,
                 volume_available: self.volume_available,
                 position_sync: false,
+                clock: None,
             },
             art_source,
         })
@@ -352,6 +370,19 @@ impl Players {
                 run_wpctl(&["set-mute", DEFAULT_SINK, if *muted { "1" } else { "0" }]).await?;
                 self.volume_retry_at = None;
                 self.volume_read_at = None;
+            }
+            ClientCommand::Shuffle { player_id, enabled } => {
+                let proxy = self.player_for(player_id).await?;
+                proxy.set_property("Shuffle", *enabled).await?;
+            }
+            ClientCommand::Repeat { player_id, mode } => {
+                let proxy = self.player_for(player_id).await?;
+                let status = match mode {
+                    Repeat::Off => "None",
+                    Repeat::Track => "Track",
+                    Repeat::Playlist => "Playlist",
+                };
+                proxy.set_property("LoopStatus", status).await?;
             }
             ClientCommand::Previous { player_id } | ClientCommand::Next { player_id } => {
                 let proxy = self.player_for(player_id).await?;

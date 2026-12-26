@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = { workspace = true }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 futures-util = { workspace = true }
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
 media-protocol = { path = "../media-protocol" }

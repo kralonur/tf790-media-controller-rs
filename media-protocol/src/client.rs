@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::Repeat;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthRequest {
     #[serde(rename = "type")]
@@ -60,5 +62,15 @@ pub enum ClientCommand {
     },
     Select {
         id: String,
+    },
+    // An older host ends the connection over a command it does not know. So send these two only for
+    // a player whose snapshot reports the matching state.
+    Shuffle {
+        player_id: String,
+        enabled: bool,
+    },
+    Repeat {
+        player_id: String,
+        mode: Repeat,
     },
 }

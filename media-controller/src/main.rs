@@ -23,7 +23,7 @@ use media_controller::app::{
     App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen, TransportMode, draw,
     input_damage, message_damage,
 };
-use media_protocol::{PlayerSnapshot, StateSnapshot};
+use media_protocol::{HostClock, PlayerSnapshot, Repeat, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
@@ -33,6 +33,8 @@ const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-10
 const DEMO_POSITION_US: i64 = 42_000_000;
 const DEMO_DURATION_US: i64 = 210_000_000;
 const DEMO_VOLUME_PERCENT: u32 = 50;
+// Friday, 25 December 2026, 20:26.
+const DEMO_TIME_MS: i64 = 1_798_230_360_000;
 // Refresh the local playback position twice per second by default.
 const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
 // Keep playback-position redraws at or below ten updates per second.
@@ -437,6 +439,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
             muted: false,
             volume_available: true,
             position_sync: false,
+            clock: None,
         }),
         "playing" => Ok(StateSnapshot {
             player: Some(PlayerSnapshot {
@@ -452,12 +455,18 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
                 can_seek: true,
                 can_next: true,
                 can_previous: true,
+                shuffle: Some(false),
+                repeat: Some(Repeat::Playlist),
             }),
             players: vec!["example.player".to_owned()],
             volume: DEMO_VOLUME_PERCENT,
             muted: false,
             volume_available: true,
             position_sync: false,
+            clock: Some(HostClock {
+                unix_ms: DEMO_TIME_MS,
+                utc_offset_s: 0,
+            }),
         }),
         _ => Err(IoError::new(ErrorKind::InvalidInput, USAGE)),
     }
