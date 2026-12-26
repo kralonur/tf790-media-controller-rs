@@ -79,7 +79,10 @@ fn generate_certificate(cert: &Path, key: &Path) -> Result<()> {
     let certified = rcgen::generate_simple_self_signed(vec!["tf790-media-host".to_owned()])
         .context("cannot generate a certificate")?;
     write_private(key, certified.signing_key.serialize_pem().as_bytes())?;
-    write_private(cert, certified.cert.pem().as_bytes())
+    // A key without its certificate would be refused on every later start.
+    write_private(cert, certified.cert.pem().as_bytes()).inspect_err(|_| {
+        let _ = fs::remove_file(key);
+    })
 }
 
 fn load_or_create_token(path: &Path) -> Result<String> {
@@ -117,8 +120,12 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot create {}", path.display()))?;
+    // On a full disk, do not leave half a secret behind: it would be refused on every later start.
+    // Removing it is safe, because `create_new` means that nothing was here before.
     file.write_all(contents)
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("cannot persist {}", path.display()))
+        .and_then(|()| file.sync_all())
+        .inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })
+        .with_context(|| format!("cannot write {}", path.display()))
 }
