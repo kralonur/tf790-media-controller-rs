@@ -28,7 +28,10 @@ use media_protocol::{
     framing::{MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION},
 };
 
-use crate::lyrics::Lyrics;
+use crate::{
+    clock::{Clock, date_text, time_text},
+    lyrics::Lyrics,
+};
 
 // Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
@@ -39,6 +42,9 @@ const ALBUM_SIZE: u32 = 23;
 const FOOTER_SIZE: u32 = 19;
 const LYRIC_SIZE: u32 = 40;
 const NEXT_LYRIC_SIZE: u32 = 26;
+const CLOCK_SIZE: u32 = 230;
+const DATE_SIZE: u32 = 40;
+const CLOCK_NOTE_SIZE: u32 = 24;
 // Shown for a passage without words. Every bundled font has it, unlike a note sign.
 const NO_WORDS: &str = "·  ·  ·";
 // What the status badge takes from the line it shares with the track in the lyrics view.
@@ -461,6 +467,7 @@ pub enum Message {
     ToggleSettings,
     SelectTransport(TransportMode),
     BrightnessChanged(u32),
+    SetClockMinutes(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -487,12 +494,42 @@ struct LyricRows {
     next: Vec<String>,
 }
 
+// Touchscreen choices. The configured timeout can also be a fractional number of minutes.
+pub const CLOCK_MINUTES: [u32; 5] = [0, 1, 5, 10, 30];
+
+#[derive(Clone, Copy)]
+pub struct ClockSettings {
+    // Disabling the clock must not lose the preferred time format.
+    pub after: Option<Duration>,
+    pub twelve_hours: bool,
+}
+
+impl Default for ClockSettings {
+    fn default() -> Self {
+        Self {
+            after: Some(Duration::from_mins(5)),
+            twelve_hours: false,
+        }
+    }
+}
+
+impl ClockSettings {
+    pub fn timeout(minutes: u32) -> Option<Duration> {
+        (minutes != 0).then(|| Duration::from_mins(minutes.into()))
+    }
+}
+
 pub struct App {
     state: Option<State>,
     labels: TrackLabels,
     lyrics: Option<Lyrics>,
     lyrics_open: bool,
     lyric_rows: Option<LyricRows>,
+    clock: Option<Clock>,
+    clock_settings: ClockSettings,
+    // The minute on screen while the panel is a clock.
+    clock_shown: Option<i64>,
+    active_at: Instant,
     connected: bool,
     error: Option<String>,
     seek_draft: Option<u32>,
@@ -529,6 +566,10 @@ impl App {
             lyrics: None,
             lyrics_open: false,
             lyric_rows: None,
+            clock: None,
+            clock_settings: ClockSettings::default(),
+            clock_shown: None,
+            active_at: Instant::now(),
             connected: false,
             error: None,
             seek_draft: None,
@@ -553,6 +594,12 @@ impl App {
                 height: Screen::CANVAS_HEIGHT,
             },
         }
+    }
+
+    /// Show the time of day once nothing has played and nobody has touched the panel for a while.
+    pub fn with_clock(mut self, settings: ClockSettings) -> Self {
+        self.clock_settings = settings;
+        self
     }
 
     pub fn screen(&self) -> Screen {
@@ -636,6 +683,9 @@ impl App {
             );
         }
         let now = Instant::now();
+        if self.connected && self.is_playing() {
+            self.active_at = now;
+        }
         let position = self.position_us_at(now);
         if let Some(player) = self.state.as_mut().and_then(|state| state.player.as_mut()) {
             player.position_us = Some(position);
@@ -1711,6 +1761,11 @@ impl App {
             (Some(old), Some(new)) => old.same_track(new),
             (old, new) => old.is_none() && new.is_none(),
         };
+        // Something happened on the PC, so a panel that shows the time goes back to work. After a long
+        // break in the connection, the same track may still be playing.
+        let news = !same_track
+            || old_player.map(|old| &old.status) != new_player.map(|new| &new.status)
+            || new_player.is_some_and(|new| new.status == "Playing");
         let position = new_player.and_then(|player| player.position_us);
         let position_drift = position.is_some_and(|position| {
             position.abs_diff(self.position_us_at(now)) > POSITION_SLACK_US
@@ -1781,12 +1836,18 @@ impl App {
             self.lyric_rows = None;
             damage.add(DAMAGE_DETAILS | DAMAGE_LYRICS_BUTTON);
         }
+        if let Some(clock) = state.clock {
+            self.clock = Some(Clock::new(clock, now));
+        }
 
         self.connected = true;
         self.error = None;
         self.state = Some(state);
         if sync_position {
             damage.add(DAMAGE_SEEK);
+        }
+        if news {
+            damage.merge(self.wake(now));
         }
         damage.merge(self.advance_lyrics(now));
         damage
@@ -1840,7 +1901,8 @@ impl App {
 
     /// When the next line of the lyrics on screen begins; `advance` then shows it.
     pub fn next_lyric_at(&self, now: Instant) -> Option<Instant> {
-        if !self.lyrics_open || !self.connected || !self.is_playing() {
+        if !self.lyrics_open || !self.connected || !self.is_playing() || self.clock_shown.is_some()
+        {
             return None;
         }
         let duration = self.state.as_ref()?.player.as_ref()?.duration_us;
@@ -1857,10 +1919,48 @@ impl App {
         now.checked_add(lyrics.next_after(position, duration)?)
     }
 
+    /// Whether the panel shows only the time of day.
+    pub fn is_clock(&self) -> bool {
+        self.clock_shown.is_some()
+    }
+
+    /// Somebody is using the panel, or there is news from the PC.
+    pub fn wake(&mut self, now: Instant) -> DamageSet {
+        self.active_at = now;
+        if self.clock_shown.take().is_some() {
+            DamageSet::full()
+        } else {
+            DamageSet::default()
+        }
+    }
+
+    fn advance_clock(&mut self, now: Instant) -> DamageSet {
+        if self.connected && self.is_playing() {
+            self.active_at = now;
+        }
+        let (Some(after), Some(clock)) = (self.clock_settings.after, self.clock.as_ref()) else {
+            return DamageSet::default();
+        };
+        let minute = clock.minute(now);
+        let mut damage = DamageSet::default();
+        match self.clock_shown {
+            Some(shown) if shown == minute => return damage,
+            Some(_) => damage.add(DAMAGE_DETAILS),
+            None if now.saturating_duration_since(self.active_at) >= after => {
+                self.settings_open = false;
+                damage = DamageSet::full();
+            }
+            None => return damage,
+        }
+        self.clock_shown = Some(minute);
+        damage
+    }
+
     /// Everything that changes with time alone, apart from the seek bar.
     pub fn advance(&mut self, now: Instant) -> DamageSet {
         let mut damage = self.expire_pending(now);
         damage.merge(self.advance_lyrics(now));
+        damage.merge(self.advance_clock(now));
         damage
     }
 
@@ -1885,6 +1985,38 @@ impl App {
             damage.add(DAMAGE_VOLUME);
         }
         damage
+    }
+
+    fn clock_view(&self, minute: i64) -> Element<'_, Message, Theme, Renderer> {
+        let twelve_hours = self.clock_settings.twelve_hours;
+        let note = if !self.connected {
+            "PC not connected".to_owned()
+        } else {
+            // Already cut to a width that fits here at this smaller size.
+            title_and_artist(&self.labels.title, &self.labels.artist)
+        };
+        let time = label(time_text(minute, twelve_hours), CLOCK_SIZE)
+            .font(title_font())
+            .line_height(1.0)
+            .color(self.accent.color_at(0.86))
+            .wrapping(text::Wrapping::None);
+        Container::new(
+            Container::new(
+                Column::new()
+                    .spacing(self.screen.scale_y(18.0))
+                    .align_x(Alignment::Center)
+                    .push(time)
+                    .push(label(date_text(minute), DATE_SIZE).color(color(200, 211, 219)))
+                    .push(secondary(note, CLOCK_NOTE_SIZE).wrapping(text::Wrapping::None)),
+            )
+            .id("tf790.details")
+            .padding(INK_MARGIN)
+            .clip(true)
+            .center_x(Length::Fill),
+        )
+        .center_y(Length::Fill)
+        .width(Length::Fill)
+        .into()
     }
 
     // The part above the controls: the line being sung and what follows it.
@@ -1925,7 +2057,10 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
-        let canvas = self.player_view();
+        let canvas = match self.clock_shown {
+            Some(minute) => self.clock_view(minute),
+            None => self.player_view(),
+        };
         // The panel may not share the canvas aspect ratio; center the canvas and letterbox.
         Container::new(
             Container::new(canvas)
@@ -2463,6 +2598,42 @@ impl App {
                     .width(Length::Fill)
                     .height(32),
                 );
+            let mut timeouts = Row::new().spacing(8);
+            let mut custom = self.clock_settings.after;
+            for minutes in CLOCK_MINUTES {
+                let selected = self.clock_settings.after == ClockSettings::timeout(minutes);
+                if selected {
+                    custom = None;
+                }
+                timeouts = timeouts.push(control(
+                    if minutes == 0 {
+                        "OFF".to_owned()
+                    } else {
+                        format!("{minutes} min")
+                    },
+                    16,
+                    self.screen.scale_x(64.0),
+                    self.screen.scale_y(44.0),
+                    false,
+                    selected,
+                    None,
+                    accent,
+                    Some(Message::SetClockMinutes(minutes)),
+                ));
+            }
+            let mut heading = Row::new()
+                .align_y(Alignment::Center)
+                .push(secondary("SCREENSAVER", 18).width(Length::Fill));
+            if let Some(after) = custom {
+                let minutes = format!("{} min", after.as_secs_f64() / 60.0);
+                let value = if text_fits(&minutes, 18, BODY_FONT, 200.0) {
+                    &minutes
+                } else {
+                    "Custom"
+                };
+                heading = heading.push(label(value, 18).color(accent_color));
+            }
+            settings_content = settings_content.push(heading).push(timeouts);
             let transport_btn_h = self.screen.scale_y(40.0);
             let transport_row = Row::new()
                 .spacing(8)
@@ -2551,6 +2722,10 @@ impl App {
                     self.accent = Accent::default();
                     self.set_backdrop(BackdropColors::default());
                 }
+                return None;
+            }
+            Message::SetClockMinutes(minutes) => {
+                self.clock_settings.after = ClockSettings::timeout(minutes);
                 return None;
             }
             Message::BrightnessChanged(value) => {
@@ -2680,7 +2855,8 @@ impl App {
             | Message::ToggleSettings
             | Message::ToggleLyrics
             | Message::SelectTransport(_)
-            | Message::BrightnessChanged(_) => None,
+            | Message::BrightnessChanged(_)
+            | Message::SetClockMinutes(_) => None,
         }
     }
 }
@@ -2714,7 +2890,9 @@ pub fn message_damage(messages: &[Message]) -> DamageSet {
                 damage.add(DAMAGE_SETTINGS | DAMAGE_VOLUME | DAMAGE_CONTROLS | DAMAGE_ARTWORK);
             }
             Message::SelectTransport(_) => damage = DamageSet::full(),
-            Message::BrightnessChanged(_) => damage.add(DAMAGE_SETTINGS),
+            Message::BrightnessChanged(_) | Message::SetClockMinutes(_) => {
+                damage.add(DAMAGE_SETTINGS)
+            }
         }
     }
     damage

@@ -5,6 +5,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod layer;
 mod preview;
+mod settings;
 
 use std::{
     error::Error,
@@ -20,13 +21,14 @@ use iced_runtime::{
 };
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_controller::app::{
-    App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen, TouchTarget,
-    TransportMode, draw, input_damage, message_damage,
+    App, ClockSettings, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen,
+    TouchTarget, TransportMode, draw, input_damage, message_damage,
 };
 use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
+use settings::SavedSettings;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings|lyrics> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str =
     "commands: toggle, previous, next, shuffle, repeat, lyrics, mute, volume <0-100>, seek <0-100>";
 
@@ -41,6 +43,9 @@ const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
 // Keep playback-position redraws at or below ten updates per second.
 const MIN_POSITION_INTERVAL_MS: u64 = 100;
 const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
+// Turn into a clock when nothing has happened for this long; zero turns that off.
+const CLOCK_AFTER_ENV: &str = "TF790_CLOCK_AFTER_MINUTES";
+const CLOCK_FORMAT_ENV: &str = "TF790_CLOCK_FORMAT";
 // A directory with fonts for scripts that the bundled ones lack.
 const FONT_DIR_ENV: &str = "TF790_FONT_DIR";
 // Tokio stdin reads cannot be cancelled; allow 100 ms for runtime teardown instead of
@@ -173,6 +178,38 @@ fn position_interval() -> Result<Duration, IoError> {
         ));
     }
     Ok(Duration::from_millis(milliseconds))
+}
+
+/// How long to wait before the clock appears; `None` if it never does.
+fn clock_after(saved: &SavedSettings) -> Result<Option<Duration>, IoError> {
+    if let Some(minutes) = saved.clock_minutes.as_ref().and_then(|s| s.value) {
+        return Ok(ClockSettings::timeout(minutes));
+    }
+    let Some(value) = optional_env(CLOCK_AFTER_ENV)? else {
+        return Ok(ClockSettings::default().after);
+    };
+    let after = value
+        .parse::<f64>()
+        .ok()
+        .and_then(|minutes| Duration::try_from_secs_f64(minutes * 60.0).ok())
+        .ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidInput,
+                format!("{CLOCK_AFTER_ENV} must be a number of minutes"),
+            )
+        })?;
+    Ok((!after.is_zero()).then_some(after))
+}
+
+fn twelve_hour_clock() -> Result<bool, IoError> {
+    match optional_env(CLOCK_FORMAT_ENV)?.as_deref() {
+        None | Some("24") => Ok(false),
+        Some("12") => Ok(true),
+        Some(_) => Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{CLOCK_FORMAT_ENV} must be 12 or 24"),
+        )),
+    }
 }
 
 impl RenderTarget {
@@ -372,6 +409,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     app.apply_lyrics(fixture_lyrics());
                     app.handle(Message::ToggleLyrics);
                 }
+                "clock" => {
+                    app = app.with_clock(ClockSettings {
+                        after: Some(Duration::ZERO),
+                        twelve_hours: false,
+                    });
+                    app.advance(Instant::now());
+                }
                 _ => {}
             }
             preview::write_ppm(&app, output)
@@ -457,10 +501,10 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
             position_sync: false,
             clock: None,
         }),
-        "playing" => Ok(StateSnapshot {
+        "playing" | "clock" => Ok(StateSnapshot {
             player: Some(PlayerSnapshot {
                 id: "org.mpris.MediaPlayer2.sonora".to_owned(),
-                status: "Playing".to_owned(),
+                status: if mode == "clock" { "Paused" } else { "Playing" }.to_owned(),
                 title: "Sample track".to_owned(),
                 artist: "Sample artist".to_owned(),
                 album: Some("Sample album".to_owned()),
@@ -504,8 +548,23 @@ fn fixture_lyrics() -> Vec<LyricLine> {
     .to_vec()
 }
 
+// Apply the remembered level at once, and return the level the panel now has.
+fn restore_brightness(target: &mut RenderTarget, saved: &SavedSettings) -> Option<u32> {
+    let hardware = target.brightness_percent()?;
+    let Some(percent) = saved.brightness.as_ref().and_then(|s| s.value) else {
+        return Some(hardware);
+    };
+    match target.set_brightness_percent(percent) {
+        Ok(()) => Some(percent),
+        Err(error) => {
+            tracing::warn!(%error, "cannot restore the saved brightness");
+            Some(hardware)
+        }
+    }
+}
+
 fn render_connected_state(
-    target: RenderTarget,
+    mut target: RenderTarget,
     input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -549,14 +608,33 @@ fn render_connected_state(
             Duration::from_millis(DEFAULT_POSITION_INTERVAL_MS)
         }
     };
-    let brightness = target.brightness_percent();
+    let saved = SavedSettings::load();
+    let after = match clock_after(&saved) {
+        Ok(after) => after,
+        Err(error) => {
+            note(error)?;
+            ClockSettings::default().after
+        }
+    };
+    let twelve_hours = match twelve_hour_clock() {
+        Ok(twelve_hours) => twelve_hours,
+        Err(error) => {
+            note(error)?;
+            false
+        }
+    };
+    let brightness = restore_brightness(&mut target, &saved);
     let mut initial_app = App::new(
         geometry,
         endpoints.selected,
         endpoints.available(),
         brightness.unwrap_or(70),
         brightness.is_some(),
-    );
+    )
+    .with_clock(ClockSettings {
+        after,
+        twelve_hours,
+    });
     initial_app.apply_state(fixture_snapshot("empty")?);
     initial_app.set_connected(false);
     initial_app.set_error(configuration_error);
@@ -570,6 +648,7 @@ fn render_connected_state(
             input_events,
             watch_updates,
             initial_app,
+            saved,
             interval,
         ))
         .map_err(IoError::other);
@@ -584,6 +663,7 @@ async fn render_connection(
     mut input_events: Option<tokio::sync::mpsc::Receiver<InputUpdate>>,
     watch_updates: bool,
     initial_app: App,
+    mut saved: SavedSettings,
     position_interval: Duration,
 ) -> ClientResult<()> {
     let mut session = endpoints.initial.clone().map(MediaSession::spawn);
@@ -598,6 +678,9 @@ async fn render_connection(
     let mut switch_at_once = true;
     let mut touch: Option<TouchTarget> = None;
     let mut last_point = None;
+    let mut brightness_changed = false;
+    // The touch that woke the panel must not also press what appears under the finger.
+    let mut waking_touch = false;
     let mut cursor = mouse::Cursor::Unavailable;
     let mut last_position_draw = Instant::now();
     let mut position_updates = tokio::time::interval_at(
@@ -758,6 +841,23 @@ async fn render_connection(
                         cursor = mouse::Cursor::Unavailable;
                         continue;
                     }
+                    if let Some(app) = current_app.as_mut() {
+                        if app.is_clock() {
+                            waking_touch = true;
+                            // The clock may have appeared under a resting finger. That touch is over.
+                            if touch.take().is_some() {
+                                cancel_touch(&mut target, app);
+                            }
+                            last_point = None;
+                            cursor = mouse::Cursor::Unavailable;
+                        }
+                        let damage = app.wake(Instant::now());
+                        target.render(app, cursor, damage)?;
+                    }
+                    if waking_touch {
+                        waking_touch = pressed != Some(false);
+                        continue;
+                    }
                     let point = Point::new(x as f32, y as f32);
                     let mut events = Vec::with_capacity(2);
                     if last_point != Some(point) {
@@ -792,6 +892,7 @@ async fn render_connection(
                                         Message::ToggleSettings
                                             | Message::SelectTransport(_)
                                             | Message::BrightnessChanged(_)
+                                            | Message::SetClockMinutes(_)
                                     )
                                 {
                                     continue;
@@ -801,11 +902,19 @@ async fn render_connection(
                                         match target.set_brightness_percent(percent) {
                                             Ok(()) => {
                                                 app.set_brightness(percent);
+                                                brightness_changed = true;
                                             }
                                             Err(error) => damage.merge(app.set_error(Some(format!("cannot set display brightness: {error}")))),
                                         }
                                     }
                                     continue;
+                                }
+                                // Preset buttons fire only on release, unlike the brightness slider.
+                                if let Message::SetClockMinutes(minutes) = message
+                                    && let Some(clock) = saved.clock_minutes.as_mut()
+                                    && let Err(error) = clock.save(minutes)
+                                {
+                                    tracing::warn!(%error, "the clock timeout will not survive a restart");
                                 }
                                 let command = app.handle(message);
                                 if let Some(command) = command
@@ -831,6 +940,14 @@ async fn render_connection(
                                 mouse::Cursor::Unavailable
                             };
                             target.render(app, cursor, damage)?;
+                            // One write when the finger lifts, not one for every step of a drag.
+                            if touch.is_none()
+                                && std::mem::take(&mut brightness_changed)
+                                && let Some(brightness) = saved.brightness.as_mut()
+                                && let Err(error) = brightness.save(app.brightness_percent())
+                            {
+                                tracing::warn!(%error, "the brightness will not survive a restart");
+                            }
                         }
                         last_point = Some(point);
                     }
@@ -842,7 +959,11 @@ async fn render_connection(
                         cancel_touch(&mut target, app);
                     }
                     last_point = None;
+                    waking_touch = false;
                     cursor = mouse::Cursor::Unavailable;
+                    if let Some(app) = current_app.as_mut() {
+                        let _ = app.wake(Instant::now());
+                    }
                     if let Err(error) = target.toggle_screen_power()
                         && let Some(app) = current_app.as_mut()
                     {
@@ -864,6 +985,7 @@ async fn render_connection(
                             damage = DamageSet::full();
                         }
                         last_point = None;
+                        waking_touch = false;
                         cursor = mouse::Cursor::Unavailable;
                         damage.merge(app.set_error(Some(format!(
                             "input device stopped, reopening it: {error}"
@@ -926,6 +1048,7 @@ async fn render_connection(
                             }
                         };
                         let mut damage = message_damage(&messages);
+                        damage.merge(app.wake(Instant::now()));
                         for message in messages {
                             if let Some(command) = app.handle(message)
                                 && let Some(session) = session.as_ref()

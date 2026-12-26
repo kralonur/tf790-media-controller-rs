@@ -11,9 +11,9 @@ use iced_runtime::{
     user_interface,
 };
 use media_controller::app::{
-    App, DamageSet, FrameBuffer, Message, PanelGeometry, TransportMode, draw,
+    App, ClockSettings, DamageSet, FrameBuffer, Message, PanelGeometry, TransportMode, draw,
 };
-use media_protocol::{LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
+use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
 
 fn snapshot() -> StateSnapshot {
     StateSnapshot {
@@ -144,6 +144,30 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
         }
         let damage = app.apply_state(state.clone());
         verify(&app, damage);
+        // The clock replaces everything, changes every minute, and gives everything back.
+        app = app.with_clock(ClockSettings {
+            after: Some(Duration::from_secs(60)),
+            twelve_hours: geometry.width == 1000,
+        });
+        state.clock = Some(HostClock {
+            unix_ms: 1_798_230_360_000,
+            utc_offset_s: 0,
+        });
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        let now = Instant::now();
+        for minutes in [1, 2, 3] {
+            let damage = app.advance(now + Duration::from_secs(minutes * 60));
+            assert!(app.is_clock() && !damage.is_empty());
+            verify(&app, damage);
+        }
+        let damage = app.set_connected(false);
+        verify(&app, damage);
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        assert!(app.is_clock(), "reconnecting to a paused player is no news");
+        let damage = app.wake(Instant::now());
+        verify(&app, damage);
         state.volume = 75;
         let damage = app.apply_state(state.clone());
         verify(&app, damage);
@@ -168,6 +192,8 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
         verify(&app, damage);
         for message in [
             Message::ToggleSettings,
+            Message::SetClockMinutes(0),
+            Message::SetClockMinutes(10),
             Message::ToggleSettings,
             Message::SelectTransport(TransportMode::Usb),
         ] {
@@ -427,6 +453,81 @@ fn long_metadata_leaves_the_controls_alone() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+// The panel is a clock only while nobody needs the player, and never without the host's time.
+#[test]
+fn clock_appears_when_idle_and_leaves_for_music() {
+    let app = || {
+        App::new(
+            PanelGeometry::new(1600, 600),
+            TransportMode::Wifi,
+            [true, true],
+            70,
+            true,
+        )
+    };
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let mut state = snapshot();
+
+    let mut timeless = app();
+    timeless.apply_state(state.clone());
+    timeless.advance(at(3600));
+    assert!(!timeless.is_clock(), "the time is unknown");
+
+    let mut app = app();
+    state.clock = Some(HostClock {
+        unix_ms: 0,
+        utc_offset_s: 0,
+    });
+    let play = |state: &mut StateSnapshot, status: &str| {
+        if let Some(player) = state.player.as_mut() {
+            player.status = status.into();
+        }
+    };
+    play(&mut state, "Playing");
+    app.apply_state(state.clone());
+    app.advance(at(3600));
+    assert!(!app.is_clock(), "music is playing");
+    play(&mut state, "Paused");
+    app.apply_state(state.clone());
+    app.wake(at(3600));
+    app.advance(at(3890));
+    assert!(!app.is_clock(), "paused for less than five minutes");
+    app.advance(at(3910));
+    assert!(app.is_clock());
+    state.volume = 20;
+    app.apply_state(state.clone());
+    assert!(app.is_clock(), "the volume is no reason to leave");
+    play(&mut state, "Playing");
+    app.apply_state(state.clone());
+    assert!(!app.is_clock(), "music started");
+
+    // The link was gone for ten minutes of a long track, which is still the same afterwards.
+    app.set_connected(false);
+    app.advance(at(8000));
+    assert!(app.is_clock(), "nothing to show without the PC");
+    app.apply_state(state);
+    assert!(!app.is_clock(), "the same music is still playing");
+
+    // Even offline, the saved host time is available and the screensaver is a local choice.
+    app.set_connected(false);
+    assert!(app.handle(Message::SetClockMinutes(0)).is_none());
+    app.wake(at(8000));
+    app.advance(at(18000));
+    assert!(!app.is_clock(), "Off must suppress the clock indefinitely");
+    let mut idle_since = 18000;
+    for minutes in [1, 5, 10, 30] {
+        app.wake(at(idle_since));
+        assert!(app.handle(Message::SetClockMinutes(minutes)).is_none());
+        let deadline = idle_since + u64::from(minutes) * 60;
+        app.advance(at(deadline - 1));
+        assert!(!app.is_clock(), "too early for {minutes} minutes");
+        app.advance(at(deadline));
+        assert!(app.is_clock(), "no clock after {minutes} minutes");
+        idle_since = deadline + 1;
+    }
+}
+
 // Waiting for the next line must end at that line: too early leaves the old one on screen, and
 // lines past the end of the track would be waited for in a loop.
 #[test]
@@ -542,5 +643,62 @@ fn a_reused_track_id_does_not_inherit_a_pending_seek() -> Result<(), Box<dyn std
     next.position_sync = true;
     app.apply_state(next);
     assert_eq!(app.position_us_at(Instant::now()), 0);
+    Ok(())
+}
+
+// Neither a position chosen in a track that has ended nor its name belongs to what comes after it.
+#[test]
+fn a_new_track_inherits_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts(None)?;
+    let geometry = PanelGeometry::new(1600, 600);
+    let app = || {
+        App::new(geometry, TransportMode::Wifi, [true, true], 70, true).with_clock(ClockSettings {
+            after: Some(Duration::from_secs(60)),
+            twelve_hours: false,
+        })
+    };
+    let mut used = app();
+    used.apply_state(snapshot());
+    used.handle(Message::SeekChanged(900));
+    let mut next = snapshot();
+    if let Some(player) = next.player.as_mut() {
+        player.track_id = Some("/test/next".into());
+    }
+    used.apply_state(next);
+    assert!(
+        used.handle(Message::SeekReleased).is_none(),
+        "seeked in the wrong track"
+    );
+
+    // The player quit while the panel was moving to the other link.
+    used.handle(Message::SelectTransport(TransportMode::Usb));
+    let mut nothing = snapshot();
+    nothing.player = None;
+    nothing.players.clear();
+    nothing.clock = Some(HostClock {
+        unix_ms: 1_798_230_360_000,
+        utc_offset_s: 0,
+    });
+    let now = Instant::now();
+    let clock = |mut app: App| {
+        app.apply_state(nothing.clone());
+        app.advance(now + Duration::from_secs(90));
+        assert!(app.is_clock());
+        let mut frame = FrameBuffer::new(geometry);
+        draw(
+            &app,
+            user_interface::Cache::new(),
+            &mut Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+            &mut frame,
+            &mut |_, _, _, _, _| {},
+            mouse::Cursor::Unavailable,
+            DamageSet::full(),
+        );
+        frame.pixels().to_vec()
+    };
+    assert!(
+        clock(used) == clock(app()),
+        "the clock names a track that is gone"
+    );
     Ok(())
 }
