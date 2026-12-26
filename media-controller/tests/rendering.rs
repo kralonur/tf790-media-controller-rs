@@ -1,6 +1,9 @@
 //! Black-box rendering checks: incremental updates must match a full panel repaint.
 
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use iced_renderer::Renderer;
 use iced_runtime::{
@@ -10,7 +13,7 @@ use iced_runtime::{
 use media_controller::app::{
     App, DamageSet, FrameBuffer, Message, PanelGeometry, TransportMode, draw,
 };
-use media_protocol::{PlayerSnapshot, Repeat, StateSnapshot};
+use media_protocol::{LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
 
 fn snapshot() -> StateSnapshot {
     StateSnapshot {
@@ -39,11 +42,23 @@ fn snapshot() -> StateSnapshot {
     }
 }
 
+// One line every ten seconds.
+fn lyrics(lines: &[&str]) -> Vec<LyricLine> {
+    lines
+        .iter()
+        .zip(0..)
+        .map(|(text, index)| LyricLine {
+            at_ms: index * 10_000,
+            text: (*text).to_owned(),
+        })
+        .collect()
+}
+
 // Damage mistakes leave permanent stale pixels on fb0. Exercise actual rendering at fractional
 // scales, footer-induced layout moves, reconnection and settings, rather than private bit masks.
 #[test]
 fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Error>> {
-    media_controller::app::load_fonts()?;
+    media_controller::app::load_fonts(None)?;
     for geometry in [
         PanelGeometry::new(1600, 600),
         PanelGeometry::new(1000, 375),
@@ -103,7 +118,39 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
             );
         };
         verify(&app, DamageSet::full());
+        // A paused position cannot advance by itself, even within our allowance for clock drift.
+        if let Some(player) = state.player.as_mut() {
+            player.position_us = Some(43_000_000);
+        }
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        // Lyrics come and go, their lines change with the position, and the options with the player.
+        let damage = app.apply_lyrics(lyrics(&["One", &"Many words ".repeat(20), "Three", ""]));
+        verify(&app, damage);
+        let damage = media_controller::app::message_damage(&[Message::ToggleLyrics]);
+        app.handle(Message::ToggleLyrics);
+        verify(&app, damage);
+        for second in [0, 11, 21, 31, 1] {
+            if let Some(player) = state.player.as_mut() {
+                player.position_us = Some(second * 1_000_000);
+                player.shuffle = player.shuffle.map(|on| !on);
+                player.repeat = (second != 21).then_some(Repeat::Track);
+            }
+            let damage = app.apply_state(state.clone());
+            verify(&app, damage);
+        }
+        if let Some(player) = state.player.as_mut() {
+            player.title = "Another track, without lyrics".into();
+        }
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
         state.volume = 75;
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        // The PC rounds 76 back to 75, so the acknowledgement changes no field of the snapshot.
+        app.handle(Message::VolumeChanged(76));
+        app.handle(Message::VolumeReleased);
+        verify(&app, DamageSet::full());
         let damage = app.apply_state(state.clone());
         verify(&app, damage);
         let damage = app.set_error(Some(
@@ -136,7 +183,7 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
 // finger, so its repaint must not depend on what the finger happens to be over.
 #[test]
 fn sliders_repaint_when_the_finger_drifts_off() -> Result<(), Box<dyn std::error::Error>> {
-    media_controller::app::load_fonts()?;
+    media_controller::app::load_fonts(None)?;
     let geometry = PanelGeometry::new(1600, 600);
     let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
     app.apply_state(snapshot());
@@ -191,8 +238,33 @@ fn panel_pixels(app: &App) -> Vec<u32> {
 }
 
 #[test]
+fn reconnect_forgets_lyrics_but_not_the_open_view() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts(None)?;
+    let geometry = PanelGeometry::new(1000, 375);
+    let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
+    app.apply_state(snapshot());
+    let plain = panel_pixels(&app);
+    app.apply_lyrics(lyrics(&["Old line"]));
+    app.handle(Message::ToggleLyrics);
+    let open = panel_pixels(&app);
+    assert!(open != plain);
+    app.apply_state(snapshot());
+    assert!(panel_pixels(&app) == open, "ordinary update lost lyrics");
+    app.set_connected(false);
+    let offline = panel_pixels(&app);
+    app.apply_state(snapshot());
+    assert!(panel_pixels(&app) == plain, "stale lyrics or button");
+    app.set_connected(false);
+    assert!(panel_pixels(&app) != offline, "offline view lost lyrics");
+    app.apply_state(snapshot());
+    app.apply_lyrics(lyrics(&["Old line"]));
+    assert!(panel_pixels(&app) == open, "lyrics preference lost");
+    Ok(())
+}
+
+#[test]
 fn reconnect_can_refresh_or_clear_the_same_cover() -> Result<(), Box<dyn std::error::Error>> {
-    media_controller::app::load_fonts()?;
+    media_controller::app::load_fonts(None)?;
     let geometry = PanelGeometry::new(1000, 375);
     let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
     app.apply_state(snapshot());
@@ -235,7 +307,7 @@ fn reconnect_can_refresh_or_clear_the_same_cover() -> Result<(), Box<dyn std::er
 // TinySkia RGBA and framebuffer BGRA must not swap artwork's red and blue channels.
 #[test]
 fn panel_artwork_preserves_rgb_channels() -> Result<(), Box<dyn std::error::Error>> {
-    media_controller::app::load_fonts()?;
+    media_controller::app::load_fonts(None)?;
     let mut app = App::new(
         PanelGeometry::new(1600, 600),
         TransportMode::Wifi,
@@ -294,5 +366,181 @@ fn empty_player_list_and_unknown_duration_are_usable() -> io::Result<()> {
     app.apply_state(state);
     assert!(app.handle(Message::SelectNextPlayer).is_none());
     assert_eq!(app.position_us_at(std::time::Instant::now()), 42_000_000);
+    Ok(())
+}
+
+// A title that wraps pushes the play controls and the seek bar out of the panel. Capital Ws are the
+// widest Latin letters, the spaces give them places to wrap, and a tag may contain a line break.
+#[test]
+fn long_metadata_leaves_the_controls_alone() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts(None)?;
+    let geometry = PanelGeometry::new(1600, 600);
+    let render = |text: &str| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut state = snapshot();
+        let player = state.player.as_mut().ok_or("the snapshot has a player")?;
+        player.title = text.into();
+        player.artist = text.into();
+        player.album = Some(text.into());
+        let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
+        app.apply_state(state);
+        let mut frame = FrameBuffer::new(geometry);
+        draw(
+            &app,
+            user_interface::Cache::new(),
+            &mut Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+            &mut frame,
+            &mut |_, _, _, _, _| {},
+            mouse::Cursor::Unavailable,
+            DamageSet::full(),
+        );
+        // Everything from the top of the play controls down.
+        Ok(frame.pixels()[285 * 1600..].to_vec())
+    };
+    let short = render("Short")?;
+    assert!(
+        render(&"WWWW ".repeat(60))? == short,
+        "a wide title moved them"
+    );
+    assert!(render("Two\nlines")? == short, "a line break moved them");
+    // Lyrics take the place of the metadata, so the same limit applies to them.
+    let render = |text: &str| {
+        let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
+        app.apply_state(snapshot());
+        app.apply_lyrics(lyrics(&[text; 9]));
+        app.handle(Message::ToggleLyrics);
+        let mut frame = FrameBuffer::new(geometry);
+        draw(
+            &app,
+            user_interface::Cache::new(),
+            &mut Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+            &mut frame,
+            &mut |_, _, _, _, _| {},
+            mouse::Cursor::Unavailable,
+            DamageSet::full(),
+        );
+        frame.pixels()[285 * 1600..].to_vec()
+    };
+    assert!(
+        render(&"WWWW ".repeat(60)) == render("Short"),
+        "wide lyrics moved them"
+    );
+    Ok(())
+}
+
+// Waiting for the next line must end at that line: too early leaves the old one on screen, and
+// lines past the end of the track would be waited for in a loop.
+#[test]
+fn next_lyric_is_due_when_its_line_begins() -> io::Result<()> {
+    let mut app = App::new(
+        PanelGeometry::new(1600, 600),
+        TransportMode::Wifi,
+        [true, true],
+        70,
+        true,
+    );
+    let mut state = snapshot();
+    let player = state
+        .player
+        .as_mut()
+        .ok_or_else(|| io::Error::other("the snapshot has a player"))?;
+    player.status = "Playing".into();
+    player.position_us = Some(4_000_000);
+    player.duration_us = Some(15_000_000);
+    // The position counts from some moment between these two, however slow the computer is.
+    let before = Instant::now();
+    app.apply_state(state.clone());
+    let after = Instant::now();
+    app.apply_lyrics(lyrics(&["One", "Two", "After the end"]));
+    let now = Instant::now();
+    assert!(app.next_lyric_at(now).is_none(), "the lyrics are not shown");
+    app.handle(Message::ToggleLyrics);
+    let due = app
+        .next_lyric_at(now)
+        .ok_or_else(|| io::Error::other("the second line is due"))?;
+    let six_seconds = Duration::from_secs(6);
+    assert!(
+        due >= before + six_seconds && due <= after + six_seconds + Duration::from_micros(1),
+        "{:?}",
+        due - before
+    );
+    assert!(app.advance(due - Duration::from_millis(20)).is_empty());
+    // The panel was busy drawing when the line began. Waiting for the one after it would skip it.
+    let late = due + Duration::from_millis(30);
+    assert_eq!(app.next_lyric_at(late), Some(late));
+    assert!(!app.advance(late).is_empty());
+    assert!(
+        app.next_lyric_at(due).is_none(),
+        "nothing follows in this track"
+    );
+    Ok(())
+}
+
+// A slider can go away in the middle of a drag. Its old value must neither stick on screen nor
+// become a command when the finger lifts.
+#[test]
+fn disabled_sliders_forget_the_drag() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts(None)?;
+    let new_app = || {
+        App::new(
+            PanelGeometry::new(1000, 375),
+            TransportMode::Wifi,
+            [true, true],
+            70,
+            true,
+        )
+    };
+    let mut app = new_app();
+    app.apply_state(snapshot());
+    app.handle(Message::SeekChanged(900));
+    app.handle(Message::VolumeChanged(90));
+    let mut state = snapshot();
+    state.volume_available = false;
+    state.player.as_mut().ok_or("missing player")?.can_seek = false;
+    app.apply_state(state.clone());
+    let mut expected = new_app();
+    expected.apply_state(state);
+    assert!(
+        panel_pixels(&app) == panel_pixels(&expected),
+        "stale preview"
+    );
+    assert!(app.handle(Message::SeekReleased).is_none());
+    assert!(app.handle(Message::VolumeReleased).is_none());
+
+    app.apply_state(snapshot());
+    app.handle(Message::SeekChanged(900));
+    app.handle(Message::VolumeChanged(90));
+    assert!(app.handle(Message::SeekReleased).is_some());
+    assert!(app.handle(Message::VolumeReleased).is_some());
+    Ok(())
+}
+
+// Some players give every track the same object path. A seek sent just before a skip belongs to
+// the previous title, even when the new player reports that exact path.
+#[test]
+fn a_reused_track_id_does_not_inherit_a_pending_seek() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = App::new(
+        PanelGeometry::new(1000, 375),
+        TransportMode::Wifi,
+        [true, true],
+        70,
+        true,
+    );
+    app.apply_state(snapshot());
+    app.handle(Message::SeekChanged(900));
+    assert!(app.handle(Message::SeekReleased).is_some());
+    app.apply_state(snapshot());
+    assert_eq!(
+        app.position_us_at(Instant::now()),
+        189_000_000,
+        "old state undid the seek"
+    );
+
+    let mut next = snapshot();
+    let player = next.player.as_mut().ok_or("missing player")?;
+    player.title = "Another track".into();
+    player.position_us = Some(0);
+    next.position_sync = true;
+    app.apply_state(next);
+    assert_eq!(app.position_us_at(Instant::now()), 0);
     Ok(())
 }

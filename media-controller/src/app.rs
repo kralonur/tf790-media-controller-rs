@@ -7,14 +7,16 @@
 use std::{
     borrow::Cow,
     io,
+    path::Path,
     time::{Duration, Instant},
 };
 
-use iced_renderer::Renderer;
+use iced_renderer::{Renderer, graphics::text::Paragraph};
 use iced_runtime::{
     core::{
-        Alignment, Color, Element, Font, Length, Point, Rectangle, Size, mouse,
+        Alignment, Color, Element, Font, Length, Pixels, Point, Rectangle, Size, alignment, mouse,
         renderer::{self},
+        text::{self, Paragraph as _},
         widget::{self, Id},
     },
     user_interface::{self, UserInterface},
@@ -22,12 +24,37 @@ use iced_runtime::{
 use iced_widget::{Button, Column, Container, Image, Row, Slider, Stack, Text, Theme, opaque};
 use image::imageops::FilterType;
 use media_protocol::{
-    ClientCommand, StateSnapshot as State,
+    ClientCommand, LyricLine, PlayerSnapshot, Repeat, StateSnapshot as State,
     framing::{MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION},
 };
 
+use crate::lyrics::Lyrics;
+
 // Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
+// Text sizes on the design canvas, shared by drawing and measuring.
+const TITLE_SIZE: u32 = 52;
+const ARTIST_SIZE: u32 = 29;
+const ALBUM_SIZE: u32 = 23;
+const FOOTER_SIZE: u32 = 19;
+const LYRIC_SIZE: u32 = 40;
+const NEXT_LYRIC_SIZE: u32 = 26;
+// Shown for a passage without words. Every bundled font has it, unlike a note sign.
+const NO_WORDS: &str = "·  ·  ·";
+// What the status badge takes from the line it shares with the track in the lyrics view.
+const BADGE_WIDTH: f32 = 170.0;
+const BODY_FONT: Font = Font::with_name("Fira Sans");
+// Horizontal margin of the canvas, and the gap between the cover and the metadata.
+const PANEL_MARGIN: f32 = 32.0;
+const COVER_GAP: f32 = 56.0;
+// Some letters start left of their place in the line, such as J, by up to an eighth of their size.
+// The area that is repainted with the title includes that much. Everything in it is clipped, because
+// stacked accents and tall scripts reach further than any margin.
+const INK_MARGIN: f32 = 8.0;
+// Leave room in the header for both player names and the connection status.
+const PLAYER_NAME_SIZE: u32 = 24;
+// Bounds the work spent on absurdly long tags; far more than fits in the smallest size.
+const MAX_LINE_CHARS: usize = 400;
 // The seek slider uses one step per one-tenth of a percent.
 pub const SEEK_STEPS: u32 = 1000;
 // Allow 1.5 seconds of player rounding/network delay when acknowledging a seek.
@@ -120,6 +147,11 @@ impl Screen {
         self.scale_y(372.0)
     }
 
+    // What is left beside the cover, inside the panel's margins.
+    fn details_width(self) -> f32 {
+        self.width as f32 - 2.0 * PANEL_MARGIN - self.artwork_width() - self.scale_x(COVER_GAP)
+    }
+
     pub fn primary_button_diameter(self) -> f32 {
         self.scale_y(100.0)
     }
@@ -133,7 +165,12 @@ impl Screen {
     }
 
     pub fn settings_card_height(self) -> f32 {
-        self.scale_y(152.0)
+        self.scale_y(250.0)
+    }
+
+    // Shuffle, repeat and lyrics: smaller than the transport buttons, but still easy to hit.
+    pub fn option_button_diameter(self) -> f32 {
+        self.scale_y(74.0)
     }
 
     pub fn volume_panel_height(self) -> f32 {
@@ -162,6 +199,7 @@ const DAMAGE_SETTINGS: u16 = 1 << 9;
 const DAMAGE_FULL: u16 = 1 << 10;
 // Only the percentage and slider, so dragging does not repaint the whole volume panel.
 const DAMAGE_VOLUME_VALUE: u16 = 1 << 11;
+const DAMAGE_LYRICS_BUTTON: u16 = 1 << 12;
 const BRIGHTNESS_MIN_PERCENT: u32 = 5;
 
 // Semantic redraw reasons only; rectangles come from the current Iced layout.
@@ -238,6 +276,13 @@ impl DamageSet {
         push_bounds(
             &mut regions,
             self,
+            DAMAGE_LYRICS_BUTTON,
+            previous.lyrics_button,
+            current.lyrics_button,
+        );
+        push_bounds(
+            &mut regions,
+            self,
             DAMAGE_VOLUME,
             previous.volume,
             current.volume,
@@ -286,6 +331,7 @@ struct LayoutBounds {
     details: Option<Rectangle>,
     seek: Option<Rectangle>,
     controls: Option<Rectangle>,
+    lyrics_button: Option<Rectangle>,
     volume: Option<Rectangle>,
     volume_value: Option<Rectangle>,
     mute: Option<Rectangle>,
@@ -314,6 +360,8 @@ impl widget::Operation for LayoutBounds {
             self.seek = Some(bounds);
         } else if id == &Id::new("tf790.controls") {
             self.controls = Some(bounds);
+        } else if id == &Id::new("tf790.lyrics") {
+            self.lyrics_button = Some(bounds);
         } else if id == &Id::new("tf790.volume") {
             self.volume = Some(bounds);
         } else if id == &Id::new("tf790.volume.value") {
@@ -344,7 +392,9 @@ fn push_bounds(
     previous: Option<Rectangle>,
     current: Option<Rectangle>,
 ) {
-    if damage.contains(area) {
+    // One that has moved leaves its old place behind, whatever pushed it.
+    let moved = previous.is_some() && previous != current;
+    if damage.contains(area) || moved {
         regions.extend(previous);
         regions.extend(current);
     }
@@ -357,6 +407,7 @@ fn accent_damage() -> DamageSet {
             | DAMAGE_DETAILS
             | DAMAGE_SEEK
             | DAMAGE_CONTROLS
+            | DAMAGE_LYRICS_BUTTON
             | DAMAGE_VOLUME
             | DAMAGE_MUTE
             | DAMAGE_SETTINGS,
@@ -398,6 +449,9 @@ pub enum Message {
     Previous,
     PlayPause,
     Next,
+    Shuffle,
+    Repeat,
+    ToggleLyrics,
     SeekChanged(u32),
     SeekReleased,
     VolumeChanged(u32),
@@ -417,7 +471,6 @@ struct PositionAnchor {
 
 struct PendingSeek {
     position_us: i64,
-    track_id: String,
     at: Instant,
     previous_anchor: Option<PositionAnchor>,
 }
@@ -427,8 +480,19 @@ struct PendingVolume {
     at: Instant,
 }
 
+// The lyrics as they are drawn, for the line that is being sung.
+struct LyricRows {
+    begun: usize,
+    current: Vec<String>,
+    next: Vec<String>,
+}
+
 pub struct App {
     state: Option<State>,
+    labels: TrackLabels,
+    lyrics: Option<Lyrics>,
+    lyrics_open: bool,
+    lyric_rows: Option<LyricRows>,
     connected: bool,
     error: Option<String>,
     seek_draft: Option<u32>,
@@ -461,6 +525,10 @@ impl App {
     ) -> Self {
         Self {
             state: None,
+            labels: TrackLabels::default(),
+            lyrics: None,
+            lyrics_open: false,
+            lyric_rows: None,
             connected: false,
             error: None,
             seek_draft: None,
@@ -533,6 +601,10 @@ impl App {
         self.brightness_available
     }
 
+    pub fn brightness_percent(&self) -> u32 {
+        self.brightness_percent
+    }
+
     pub fn set_brightness(&mut self, percent: u32) {
         self.brightness_percent = percent.clamp(BRIGHTNESS_MIN_PERCENT, 100);
     }
@@ -557,12 +629,14 @@ impl App {
                     | DAMAGE_DETAILS
                     | DAMAGE_SEEK
                     | DAMAGE_CONTROLS
+                    | DAMAGE_LYRICS_BUTTON
                     | DAMAGE_VOLUME
                     | DAMAGE_MUTE
                     | DAMAGE_FOOTER,
             );
         }
-        let position = self.position_us_at(Instant::now());
+        let now = Instant::now();
+        let position = self.position_us_at(now);
         if let Some(player) = self.state.as_mut().and_then(|state| state.player.as_mut()) {
             player.position_us = Some(position);
         }
@@ -579,6 +653,7 @@ impl App {
 
     pub fn set_error(&mut self, error: Option<String>) -> DamageSet {
         let mut damage = DamageSet::default();
+        let error = error.map(sentence);
         if self.error != error {
             damage.add(DAMAGE_FOOTER | DAMAGE_VOLUME);
         }
@@ -669,7 +744,7 @@ pub const MIN_BRIGHTNESS_PERCENT: u32 = BRIGHTNESS_MIN_PERCENT;
 
 fn label(text: impl Into<String>, size: u32) -> Text<'static, Theme, Renderer> {
     Text::new(text.into())
-        .font(Font::with_name("Fira Sans"))
+        .font(BODY_FONT)
         .size(size)
         .color(Color::WHITE)
 }
@@ -682,13 +757,18 @@ fn title_font() -> Font {
     }
 }
 
-pub fn load_fonts() -> io::Result<()> {
+/// Load the bundled fonts, and every font in `extra`: the bundled ones cover Latin, Greek and
+/// Cyrillic, and the unit has no system fonts to fall back on for a title in any other script.
+pub fn load_fonts(extra: Option<&Path>) -> io::Result<()> {
     let mut font_system = iced_renderer::graphics::text::font_system()
         .write()
         .map_err(|_| io::Error::other("font system lock is poisoned"))?;
     font_system.load_font(Cow::Borrowed(include_bytes!("../assets/NotoSans-Bold.ttf")));
     // Transport and status glyphs, so the panel draws no icon bitmaps of its own.
     font_system.load_font(Cow::Borrowed(include_bytes!("../assets/Tf790Icons.ttf")));
+    if let Some(extra) = extra {
+        font_system.raw().db_mut().load_fonts_dir(extra);
+    }
     Ok(())
 }
 
@@ -982,6 +1062,10 @@ enum TransportIcon {
     Wifi,
     Usb,
     Disconnected,
+    Shuffle,
+    Repeat,
+    RepeatTrack,
+    Lyrics,
 }
 
 // The bundled icon face carries exactly the glyphs the panel uses.
@@ -1002,6 +1086,10 @@ fn icon_glyph(icon: TransportIcon) -> char {
         TransportIcon::Wifi => '\u{f1eb}',
         TransportIcon::Usb => '\u{f287}',
         TransportIcon::Disconnected => '\u{f0319}',
+        TransportIcon::Shuffle => '\u{f049d}',
+        TransportIcon::Repeat => '\u{f0456}',
+        TransportIcon::RepeatTrack => '\u{f0458}',
+        TransportIcon::Lyrics => '\u{f036c}',
     }
 }
 
@@ -1096,6 +1184,74 @@ fn transport(
     } else {
         button
     }
+}
+
+// A setting that is on or off. It has no fill while off, so that it does not compete with the
+// transport buttons beside it.
+fn option_button(
+    icon: TransportIcon,
+    on: bool,
+    accent: Accent,
+    screen: Screen,
+    message: Message,
+) -> Button<'static, Message, Theme, Renderer> {
+    let diameter = screen.option_button_diameter();
+    let ink = if on {
+        accent.color_at(0.78)
+    } else {
+        color(158, 173, 185)
+    };
+    Button::new(
+        Container::new(icon_text(icon, diameter * 0.42, ink))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::Fixed(diameter))
+    .height(Length::Fixed(diameter))
+    .style(move |_, status| {
+        use iced_widget::button;
+        let pressed = matches!(status, button::Status::Pressed);
+        button::Style {
+            background: if pressed {
+                Some(color(48, 62, 73).into())
+            } else {
+                on.then(|| accent.color_at(0.18).into())
+            },
+            border: iced_runtime::core::border::rounded(diameter / 2.0)
+                .color(if on {
+                    accent.color_at(0.38)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .width(1),
+            ..button::Style::default()
+        }
+    })
+    .on_press(message)
+}
+
+fn status_badge(
+    player: &PlayerSnapshot,
+    accent: Accent,
+) -> Element<'static, Message, Theme, Renderer> {
+    let status_text = match player.status.as_str() {
+        "Playing" => "PLAYING",
+        "Paused" => "PAUSED",
+        _ => "STOPPED",
+    };
+    Container::new(label(status_text, 16).color(accent.color_at(0.85)))
+        .padding([4, 16])
+        .style(move |_| {
+            iced_widget::container::Style::default()
+                .background(accent.color_at(0.18))
+                .border(
+                    iced_runtime::core::border::rounded(12)
+                        .color(accent.color_at(0.38))
+                        .width(1),
+                )
+        })
+        .into()
 }
 
 fn background_pixels(geometry: PanelGeometry, colors: BackdropColors) -> Vec<u32> {
@@ -1270,11 +1426,128 @@ fn slider_appearance(enabled: bool, dynamic_accent: Accent) -> iced_widget::slid
     }
 }
 
-fn shortened(text: &str, max: usize) -> String {
-    if text.chars().count() > max {
-        format!("{}…", text.chars().take(max - 1).collect::<String>())
-    } else {
-        text.to_owned()
+fn text_fits(text: &str, size: u32, font: Font, width: f32) -> bool {
+    Paragraph::with_text(text::Text {
+        content: text,
+        bounds: Size::INFINITE,
+        size: Pixels(size as f32),
+        line_height: text::LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: text::Shaping::default(),
+        wrapping: text::Wrapping::None,
+    })
+    .min_width()
+        <= width
+}
+
+// A title is a single line, whatever its tags contain, and nothing longer than this can fit.
+fn single_line(text: &str) -> String {
+    text.chars()
+        // The last two are Unicode's own line and paragraph separators.
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(MAX_LINE_CHARS)
+        .collect()
+}
+
+// Error messages begin in lower case, for use inside others. On the panel they stand alone.
+fn sentence(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => text,
+    }
+}
+
+// The longest start of the text, as a byte length, that fits together with `ending`.
+fn fitting_start(text: &str, ending: &str, size: u32, font: Font, width: f32) -> usize {
+    let ends: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    let count = ends.partition_point(|&end| {
+        text_fits(
+            &format!("{}{ending}", text[..end].trim_end()),
+            size,
+            font,
+            width,
+        )
+    });
+    ends.get(count.saturating_sub(1)).copied().unwrap_or(0)
+}
+
+// Cut a text to what fits on one line. Counting characters is not enough: a second line pushes the
+// controls out of the panel, and characters differ in width by a factor of four.
+fn fitted(text: &str, size: u32, font: Font, width: f32) -> String {
+    let text = single_line(text);
+    if text_fits(&text, size, font, width) {
+        return text;
+    }
+    let end = fitting_start(&text, "…", size, font, width);
+    format!("{}…", text[..end].trim_end())
+}
+
+// Spread a text over two lines if it needs them, and cut the second one.
+fn fitted_in_two(text: &str, size: u32, font: Font, width: f32) -> Vec<String> {
+    let text = single_line(text);
+    if text_fits(&text, size, font, width) {
+        return vec![text];
+    }
+    let end = fitting_start(&text, "", size, font, width);
+    // Break between words, unless the script has no spaces or the first word fills the line.
+    let end = text[..end]
+        .rfind(char::is_whitespace)
+        .filter(|space| *space > 0)
+        .unwrap_or(end);
+    vec![
+        text[..end].trim_end().to_owned(),
+        fitted(text[end..].trim_start(), size, font, width),
+    ]
+}
+
+// Measure the header and metadata only when the track or list of players changes, not on
+// every touch.
+#[derive(Default)]
+struct TrackLabels {
+    player: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    // Title and artist on the one line that the lyrics leave for them.
+    heading: String,
+}
+
+impl TrackLabels {
+    fn new(player: &PlayerSnapshot, state: &State, screen: Screen) -> Self {
+        let width = screen.details_width();
+        Self {
+            player: player_label(&player.id, &state.players, 400.0),
+            title: fitted(&player.title, TITLE_SIZE, title_font(), width),
+            artist: fitted(&player.artist, ARTIST_SIZE, BODY_FONT, width),
+            album: player
+                .album
+                .as_deref()
+                .filter(|album| !album.is_empty())
+                .map(|album| fitted(album, ALBUM_SIZE, BODY_FONT, width)),
+            heading: fitted(
+                &title_and_artist(&player.title, &player.artist),
+                ALBUM_SIZE,
+                BODY_FONT,
+                width - BADGE_WIDTH,
+            ),
+        }
+    }
+}
+
+fn title_and_artist(title: &str, artist: &str) -> String {
+    match (title.is_empty(), artist.is_empty()) {
+        (false, false) => format!("{title} · {artist}"),
+        (true, _) => artist.to_owned(),
+        (_, true) => title.to_owned(),
     }
 }
 
@@ -1300,6 +1573,26 @@ fn player_name(id: &str) -> &str {
         _ => id,
     };
     name.rsplit('.').next().unwrap_or(name)
+}
+
+fn player_label(id: &str, players: &[String], width: f32) -> String {
+    let name = player_name(id);
+    let display = match name {
+        "mpv" => "mpv".to_owned(),
+        "vlc" => "VLC".to_owned(),
+        _ => sentence(name.to_owned()),
+    };
+    let mut label = fitted(&display, PLAYER_NAME_SIZE, title_font(), width);
+    // Two browser instances otherwise both say "Firefox". Number just the matching names.
+    let mut matches = players
+        .iter()
+        .filter(|other| player_name(other).eq_ignore_ascii_case(name));
+    if matches.clone().nth(1).is_some()
+        && let Some(index) = matches.position(|other| other == id)
+    {
+        label.push_str(&format!(" #{}", index + 1));
+    }
+    label
 }
 
 fn rounded_artwork(
@@ -1359,11 +1652,7 @@ impl App {
             return 0;
         };
         let playing = self.connected && player.status == "Playing";
-        let pending = self
-            .seek_pending
-            .as_ref()
-            .filter(|pending| player.track_id.as_deref() == Some(pending.track_id.as_str()));
-        let position = if let Some(pending) = pending {
+        let position = if let Some(pending) = &self.seek_pending {
             pending.position_us.saturating_add(if playing {
                 now.duration_since(pending.at)
                     .as_micros()
@@ -1407,6 +1696,7 @@ impl App {
                     | DAMAGE_DETAILS
                     | DAMAGE_SEEK
                     | DAMAGE_CONTROLS
+                    | DAMAGE_LYRICS_BUTTON
                     | DAMAGE_VOLUME
                     | DAMAGE_MUTE
                     | DAMAGE_FOOTER,
@@ -1415,8 +1705,12 @@ impl App {
         if self.error.is_some() {
             damage.add(DAMAGE_FOOTER | DAMAGE_VOLUME);
         }
+        let old_player = self.state.as_ref().and_then(|state| state.player.as_ref());
         let new_player = state.player.as_ref();
-        let new_track = new_player.and_then(|player| player.track_id.as_deref());
+        let same_track = match (old_player, new_player) {
+            (Some(old), Some(new)) => old.same_track(new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
         let position = new_player.and_then(|player| player.position_us);
         let position_drift = position.is_some_and(|position| {
             position.abs_diff(self.position_us_at(now)) > POSITION_SLACK_US
@@ -1429,34 +1723,40 @@ impl App {
                 .is_none_or(|old| old.position_context_changed(&state))
             || position_drift;
 
-        if let Some(pending) = self.seek_pending.as_ref() {
-            let same_track = new_track == Some(pending.track_id.as_str());
-            let acknowledged = same_track
-                && position.is_some_and(|position| {
-                    let elapsed = if new_player.is_some_and(|player| player.status == "Playing") {
-                        now.duration_since(pending.at)
-                            .as_micros()
-                            .min(i64::MAX as u128) as i64
-                    } else {
-                        0
-                    };
-                    position.abs_diff(pending.position_us.saturating_add(elapsed))
-                        <= POSITION_SLACK_US
-                });
-            if acknowledged || !same_track {
-                self.seek_pending = None;
+        // A player can reuse a track ID. Neither a drag nor a seek already sent belongs to
+        // the next track, and a disabled slider may never send a release.
+        if !same_track || !new_player.is_some_and(|player| player.can_seek) {
+            self.seek_draft = None;
+            if self.seek_pending.take().is_some() {
                 sync_position = true;
-            } else {
-                sync_position = false;
+            }
+        } else if let Some(pending) = &self.seek_pending {
+            sync_position = position.is_some_and(|position| {
+                let elapsed = if new_player.is_some_and(|player| player.status == "Playing") {
+                    now.duration_since(pending.at)
+                        .as_micros()
+                        .min(i64::MAX as u128) as i64
+                } else {
+                    0
+                };
+                position.abs_diff(pending.position_us.saturating_add(elapsed)) <= POSITION_SLACK_US
+            });
+            if sync_position {
+                self.seek_pending = None;
             }
         }
 
-        if self
+        if !state.volume_available {
+            self.volume_draft = None;
+            self.volume_pending = None;
+        } else if self
             .volume_pending
             .as_ref()
             .is_some_and(|pending| state.volume.abs_diff(pending.percent) <= 1)
         {
+            // Rounding can bring the host back to its previous value.
             self.volume_pending = None;
+            damage.add(DAMAGE_VOLUME_VALUE);
         }
         if sync_position {
             self.position_anchor = position.map(|position_us| PositionAnchor {
@@ -1465,16 +1765,106 @@ impl App {
             });
         }
 
+        let players_changed = self
+            .state
+            .as_ref()
+            .is_some_and(|old| old.players != state.players);
+        if !same_track || players_changed {
+            self.labels = state
+                .player
+                .as_ref()
+                .map(|player| TrackLabels::new(player, &state, self.screen))
+                .unwrap_or_default();
+        }
+        // A new host may send no lyrics at all, even for the same track.
+        if (!self.connected || !same_track) && self.lyrics.take().is_some() {
+            self.lyric_rows = None;
+            damage.add(DAMAGE_DETAILS | DAMAGE_LYRICS_BUTTON);
+        }
+
         self.connected = true;
         self.error = None;
         self.state = Some(state);
         if sync_position {
             damage.add(DAMAGE_SEEK);
         }
+        damage.merge(self.advance_lyrics(now));
         damage
     }
 
-    pub fn expire_pending(&mut self, now: Instant) -> DamageSet {
+    /// Lyrics for the track on screen. The host sends them after the state that names the track.
+    pub fn apply_lyrics(&mut self, lines: Vec<LyricLine>) -> DamageSet {
+        self.lyrics = Lyrics::new(lines);
+        self.lyric_rows = None;
+        let mut damage = self.advance_lyrics(Instant::now());
+        damage.add(DAMAGE_DETAILS | DAMAGE_LYRICS_BUTTON);
+        damage
+    }
+
+    // Find the line that is being sung, and measure it only when it is a different one.
+    fn advance_lyrics(&mut self, now: Instant) -> DamageSet {
+        let mut damage = DamageSet::default();
+        let position = self.position_us_at(now);
+        let Some(lyrics) = self.lyrics.as_ref().filter(|_| self.lyrics_open) else {
+            return damage;
+        };
+        let begun = lyrics.begun(position);
+        if self
+            .lyric_rows
+            .as_ref()
+            .is_some_and(|rows| rows.begun == begun)
+        {
+            return damage;
+        }
+        let width = self.screen.details_width();
+        let (current, next) = lyrics.around(begun);
+        let current = fitted_in_two(
+            current.filter(|text| !text.is_empty()).unwrap_or(NO_WORDS),
+            LYRIC_SIZE,
+            title_font(),
+            width,
+        );
+        // Three rows in all, whatever the length of the current line.
+        let next = next
+            .take(3 - current.len())
+            .map(|text| fitted(text, NEXT_LYRIC_SIZE, BODY_FONT, width))
+            .collect();
+        self.lyric_rows = Some(LyricRows {
+            begun,
+            current,
+            next,
+        });
+        damage.add(DAMAGE_DETAILS);
+        damage
+    }
+
+    /// When the next line of the lyrics on screen begins; `advance` then shows it.
+    pub fn next_lyric_at(&self, now: Instant) -> Option<Instant> {
+        if !self.lyrics_open || !self.connected || !self.is_playing() {
+            return None;
+        }
+        let duration = self.state.as_ref()?.player.as_ref()?.duration_us;
+        let lyrics = self.lyrics.as_ref()?;
+        let position = self.position_us_at(now);
+        // A line that began while the panel was busy is due already.
+        if self
+            .lyric_rows
+            .as_ref()
+            .is_some_and(|rows| rows.begun != lyrics.begun(position))
+        {
+            return Some(now);
+        }
+        now.checked_add(lyrics.next_after(position, duration)?)
+    }
+
+    /// Everything that changes with time alone, apart from the seek bar.
+    pub fn advance(&mut self, now: Instant) -> DamageSet {
+        let mut damage = self.expire_pending(now);
+        damage.merge(self.advance_lyrics(now));
+        damage
+    }
+
+    fn expire_pending(&mut self, now: Instant) -> DamageSet {
         let mut damage = DamageSet::default();
         if self
             .seek_pending
@@ -1497,24 +1887,76 @@ impl App {
         damage
     }
 
+    // The part above the controls: the line being sung and what follows it.
+    fn lyrics_view(
+        &self,
+        player: &PlayerSnapshot,
+        rows: &LyricRows,
+    ) -> Column<'static, Message, Theme, Renderer> {
+        let mut column = Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .push(
+                Row::new()
+                    .spacing(16)
+                    .align_y(Alignment::Center)
+                    .push(status_badge(player, self.accent))
+                    .push(
+                        secondary(self.labels.heading.clone(), ALBUM_SIZE)
+                            .wrapping(text::Wrapping::None),
+                    ),
+            )
+            .push(Container::new("").height(Length::Fixed(self.screen.scale_y(8.0))));
+        for row in &rows.current {
+            column = column.push(
+                label(row.clone(), LYRIC_SIZE)
+                    .font(title_font())
+                    .line_height(1.15)
+                    .color(self.accent.color_at(0.86))
+                    .wrapping(text::Wrapping::None),
+            );
+        }
+        column = column.push(Container::new("").height(Length::Fixed(self.screen.scale_y(4.0))));
+        for row in &rows.next {
+            column =
+                column.push(secondary(row.clone(), NEXT_LYRIC_SIZE).wrapping(text::Wrapping::None));
+        }
+        column
+    }
+
     pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+        let canvas = self.player_view();
+        // The panel may not share the canvas aspect ratio; center the canvas and letterbox.
+        Container::new(
+            Container::new(canvas)
+                .width(Length::Fixed(Screen::CANVAS_WIDTH as f32))
+                .height(Length::Fixed(Screen::CANVAS_HEIGHT as f32)),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+    }
+
+    fn player_view(&self) -> Element<'_, Message, Theme, Renderer> {
         let accent = self.accent;
         let accent_color = accent.color_at(0.78);
         let player = self.state.as_ref().and_then(|s| s.player.as_ref());
-        let title = player
-            .map(|p| p.title.as_str())
+        // Without a connection nothing is known about the players, so do not blame them.
+        let (no_title, no_artist) = if self.connected {
+            ("Nothing playing", "Open a player on your PC")
+        } else {
+            ("Not connected", "Waiting for the media host on your PC")
+        };
+        let labels = player.map(|_| &self.labels);
+        let title = labels
+            .map(|labels| labels.title.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Nothing playing");
-        let artist = player
-            .map(|p| p.artist.as_str())
+            .unwrap_or(no_title);
+        let artist = labels
+            .map(|labels| labels.artist.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Open a player on your PC");
-        let album = player
-            .and_then(|p| p.album.as_deref())
-            .filter(|s| !s.is_empty());
-        let title = shortened(title, 36);
-        let artist = shortened(artist, 50);
-        let album = album.map(|a| shortened(a, 50));
+            .unwrap_or(no_artist);
+        let album = labels.and_then(|labels| labels.album.as_deref());
         let duration = player.and_then(|p| p.duration_us).unwrap_or(0).max(0);
         // While dragging, show where releasing would land rather than where playback still is.
         let position = self.seek_draft.map_or_else(
@@ -1528,7 +1970,6 @@ impl App {
         });
         let seekable = self.connected
             && player.is_some_and(|p| p.can_seek && duration > 0 && p.track_id.is_some());
-        let player_name = player.map_or("No player", |p| player_name(&p.id));
         let connected_color = if self.connected {
             accent_color
         } else {
@@ -1549,45 +1990,47 @@ impl App {
             self.screen.scale_y(36.0),
             accent_color,
         );
-        let player_label = if self.connected {
-            if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
-                format!("{player_name}  ▾")
-            } else {
-                player_name.to_owned()
-            }
+        let player_row = Row::new()
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(player_icon);
+        let active = labels.filter(|_| self.connected);
+        let player_row = if let Some(active) = active {
+            player_row.push(label(&active.player, PLAYER_NAME_SIZE).font(title_font()))
         } else {
-            "OFFLINE".to_owned()
+            player_row.push(secondary(
+                if self.connected {
+                    "No player"
+                } else {
+                    "OFFLINE"
+                },
+                30,
+            ))
         };
 
         let player_widget: Element<'_, Message, Theme, Renderer> =
             if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
                 Button::new(
                     Row::new()
-                        .spacing(12)
+                        .spacing(22)
+                        .height(self.screen.header_height())
                         .align_y(Alignment::Center)
-                        .push(player_icon)
-                        .push(secondary(player_label, 30)),
+                        .push(player_row),
                 )
-                .padding([4, 8])
+                .padding(0)
                 .style(|_, status| {
                     use iced_widget::button;
                     let pressed = matches!(status, button::Status::Pressed);
                     button::Style {
                         background: pressed.then_some(color(37, 50, 62).into()),
-                        text_color: color(158, 173, 185),
-                        border: iced_runtime::core::border::rounded(8),
+                        border: iced_runtime::core::border::rounded(23),
                         ..Default::default()
                     }
                 })
                 .on_press(Message::SelectNextPlayer)
                 .into()
             } else {
-                Row::new()
-                    .spacing(12)
-                    .align_y(Alignment::Center)
-                    .push(player_icon)
-                    .push(secondary(player_label, 30))
-                    .into()
+                player_row.into()
             };
 
         let (status_glyph, status_color) = if self.connected {
@@ -1620,25 +2063,6 @@ impl App {
             .id("tf790.header")
             .center_y(Length::Fixed(self.screen.header_height()))
             .width(Length::Fill);
-
-        let status_badge = player.map(|player| {
-            let status_text = match player.status.as_str() {
-                "Playing" => "PLAYING",
-                "Paused" => "PAUSED",
-                _ => "STOPPED",
-            };
-            Container::new(label(status_text, 16).color(accent.color_at(0.85)))
-                .padding([4, 16])
-                .style(move |_| {
-                    iced_widget::container::Style::default()
-                        .background(accent.color_at(0.18))
-                        .border(
-                            iced_runtime::core::border::rounded(12)
-                                .color(accent.color_at(0.38))
-                                .width(1),
-                        )
-                })
-        });
 
         let cover_w = self.screen.artwork_width();
         let cover_h = self.screen.artwork_height();
@@ -1699,9 +2123,33 @@ impl App {
         let progress = Container::new(progress_row)
             .id("tf790.seek")
             .width(Length::Fill);
+        // Not every player has these. One of them alone still leaves room for the other, so that the
+        // transport buttons stay in the middle.
+        let active = self.connected.then_some(player).flatten();
+        let shuffle = active.and_then(|player| player.shuffle);
+        let repeat = active.and_then(|player| player.repeat);
+        let option = |button: Option<Button<'static, Message, Theme, Renderer>>| {
+            (shuffle.is_some() || repeat.is_some()).then(|| -> Element<'_, _, _, _> {
+                match button {
+                    Some(button) => button.into(),
+                    None => Container::new("")
+                        .width(Length::Fixed(self.screen.option_button_diameter()))
+                        .into(),
+                }
+            })
+        };
         let controls = Row::new()
             .spacing(self.screen.scale_y(22.0))
             .align_y(Alignment::Center)
+            .push(option(shuffle.map(|on| {
+                option_button(
+                    TransportIcon::Shuffle,
+                    on,
+                    accent,
+                    self.screen,
+                    Message::Shuffle,
+                )
+            })))
             .push(transport(
                 TransportIcon::Previous,
                 false,
@@ -1737,42 +2185,96 @@ impl App {
                     .flatten()
                     .filter(|p| p.can_next)
                     .map(|_| Message::Next),
-            ));
-        let mut details_column = Column::new().spacing(4).width(Length::Fill);
-        if let Some(badge) = status_badge {
-            details_column = details_column
-                .push(badge)
-                .push(Container::new("").height(Length::Fixed(self.screen.scale_y(12.0))));
-        }
-        details_column = details_column
-            .push(label(title, 52).font(title_font()))
-            .push(secondary(artist, 29));
+            ))
+            .push(option(repeat.map(|mode| {
+                option_button(
+                    match mode {
+                        Repeat::Track => TransportIcon::RepeatTrack,
+                        Repeat::Off | Repeat::Playlist => TransportIcon::Repeat,
+                    },
+                    mode != Repeat::Off,
+                    accent,
+                    self.screen,
+                    Message::Repeat,
+                )
+            })));
+        let lyrics_button = active.filter(|_| self.lyrics.is_some()).map(|_| {
+            Container::new(option_button(
+                TransportIcon::Lyrics,
+                self.lyrics_open,
+                accent,
+                self.screen,
+                Message::ToggleLyrics,
+            ))
+            .id("tf790.lyrics")
+        });
+        let rows = self
+            .lyric_rows
+            .as_ref()
+            .filter(|_| self.lyrics_open && self.lyrics.is_some());
+        let details_column = if let (Some(player), Some(rows)) = (player, rows) {
+            self.lyrics_view(player, rows)
+        } else {
+            let mut column = Column::new().spacing(4).width(Length::Fill);
+            if let Some(player) = player {
+                column = column
+                    .push(status_badge(player, accent))
+                    .push(Container::new("").height(Length::Fixed(self.screen.scale_y(12.0))));
+            }
+            column
+                .push(
+                    label(title, TITLE_SIZE)
+                        .font(title_font())
+                        .wrapping(text::Wrapping::None),
+                )
+                .push(secondary(artist, ARTIST_SIZE).wrapping(text::Wrapping::None))
+                .push(
+                    album.map(|album| secondary(album, ALBUM_SIZE).wrapping(text::Wrapping::None)),
+                )
+        };
 
-        if let Some(album_name) = album {
-            details_column = details_column.push(secondary(album_name, 23));
-        }
-
+        // The margin of the metadata comes out of the gap to the cover, for everything below it too.
+        let beside_ink = iced_runtime::core::Padding {
+            left: INK_MARGIN,
+            ..iced_runtime::core::Padding::ZERO
+        };
         // Tag only the metadata, not the controls and progress below it. Their damage
         // is tracked separately, so metadata updates need not repaint the whole column.
         let details_column = Column::new()
             .spacing(4)
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(Container::new(details_column).id("tf790.details"))
+            .push(
+                Container::new(details_column)
+                    .id("tf790.details")
+                    .padding(beside_ink)
+                    .clip(true),
+            )
             .push(Container::new("").height(Length::Fill))
             .push(
-                Container::new(Container::new(controls).id("tf790.controls"))
-                    .center_x(Length::Fill)
-                    .width(Length::Fill),
+                // Equal parts on both sides keep the controls in the middle.
+                Row::new()
+                    .padding(beside_ink)
+                    .align_y(Alignment::Center)
+                    .push(Container::new("").width(Length::FillPortion(1)))
+                    .push(Container::new(controls).id("tf790.controls"))
+                    .push(
+                        Container::new(
+                            Row::new()
+                                .push(Container::new("").width(Length::Fill))
+                                .push(lyrics_button),
+                        )
+                        .width(Length::FillPortion(1)),
+                    ),
             )
             .push(Container::new("").height(Length::Fixed(self.screen.scale_y(14.0))))
-            .push(progress)
+            .push(Container::new(progress).padding(beside_ink))
             .push(Container::new("").height(Length::Fixed(self.screen.scale_y(10.0))));
         let details = Container::new(details_column)
             .width(Length::Fill)
             .height(Length::Fixed(cover_h));
         let main = Row::new()
-            .spacing(self.screen.scale_x(56.0))
+            .spacing(self.screen.scale_x(COVER_GAP) - INK_MARGIN)
             .align_y(Alignment::Start)
             .push(cover)
             .push(details);
@@ -1885,23 +2387,25 @@ impl App {
         .height(Length::Fixed(self.screen.volume_panel_height()))
         .id("tf790.volume");
         let footer = self.error.as_deref().unwrap_or(if !self.connected {
-            "Connect to your PC to start controlling playback"
+            "Connect to your PC"
         } else if self
             .state
             .as_ref()
             .is_some_and(|state| !state.volume_available)
         {
-            "Host volume unavailable — check PipeWire and wpctl on your PC"
+            "Host volume unavailable. Check PipeWire and wpctl on your PC."
         } else {
             ""
         });
+        let top_padding = 18.0;
+        let header_gap = self.screen.scale_y(22.0);
         let mut content = Column::new()
-            .padding([18, 32])
+            .padding([top_padding, PANEL_MARGIN])
             .spacing(0)
             .width(Length::Fill)
             .height(Length::Fill)
             .push(top_bar)
-            .push(Container::new("").height(Length::Fixed(self.screen.scale_y(22.0))))
+            .push(Container::new("").height(Length::Fixed(header_gap)))
             .push(main)
             .push(Container::new("").height(Length::Fill))
             .push(volume_panel);
@@ -1909,15 +2413,27 @@ impl App {
             content = content
                 .push(Container::new("").height(Length::Fixed(self.screen.scale_y(8.0))))
                 .push(
-                    Container::new(secondary(footer.chars().take(95).collect::<String>(), 19))
-                        .id("tf790.footer")
-                        .width(Length::Fill),
+                    Container::new(
+                        secondary(
+                            fitted(
+                                footer,
+                                FOOTER_SIZE,
+                                BODY_FONT,
+                                self.screen.width as f32 - 2.0 * PANEL_MARGIN,
+                            ),
+                            FOOTER_SIZE,
+                        )
+                        .wrapping(text::Wrapping::None),
+                    )
+                    .id("tf790.footer")
+                    .clip(true)
+                    .width(Length::Fill),
                 );
         }
         let base = Container::new(content)
             .width(Length::Fill)
             .height(Length::Fill);
-        let canvas: Element<'_, Message, Theme, Renderer> = if self.settings_open {
+        if self.settings_open {
             let brightness_available = self.brightness_available;
             let mut settings_content = Column::new()
                 .spacing(10)
@@ -1947,11 +2463,11 @@ impl App {
                     .width(Length::Fill)
                     .height(32),
                 );
-            let transport_btn_h = self.screen.scale_y(32.0);
+            let transport_btn_h = self.screen.scale_y(40.0);
             let transport_row = Row::new()
                 .spacing(8)
                 .align_y(Alignment::Center)
-                .push(secondary("CONNECTION", 15).width(Length::Fill))
+                .push(secondary("CONNECTION", 18).width(Length::Fill))
                 .push(control(
                     "USB",
                     14,
@@ -2007,16 +2523,7 @@ impl App {
                 .into()
         } else {
             base.into()
-        };
-        // The panel may not share the canvas aspect ratio; center the canvas and letterbox.
-        Container::new(
-            Container::new(canvas)
-                .width(Length::Fixed(Screen::CANVAS_WIDTH as f32))
-                .height(Length::Fixed(Screen::CANVAS_HEIGHT as f32)),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        }
     }
 
     pub fn handle(&mut self, message: Message) -> Option<ClientCommand> {
@@ -2031,10 +2538,10 @@ impl App {
                     self.pending_transport = Some(transport);
                     self.connected = false;
                     self.state = None;
-                    self.error = Some(match transport {
-                        TransportMode::Usb => "Connecting over USB…".into(),
-                        TransportMode::Wifi => "Connecting over Wi-Fi…".into(),
-                    });
+                    self.lyrics = None;
+                    self.lyric_rows = None;
+                    self.labels = TrackLabels::default();
+                    self.error = Some(format!("Connecting over {}…", transport.name()));
                     self.seek_draft = None;
                     self.seek_pending = None;
                     self.volume_draft = None;
@@ -2057,6 +2564,12 @@ impl App {
         if !self.connected {
             return None;
         }
+        if matches!(message, Message::ToggleLyrics) {
+            self.lyrics_open = !self.lyrics_open;
+            self.lyric_rows = None;
+            self.advance_lyrics(Instant::now());
+            return None;
+        }
         let player = self.state.as_ref().and_then(|state| state.player.as_ref());
         match message {
             Message::Previous => {
@@ -2076,6 +2589,22 @@ impl App {
                         player_id: player.id.clone(),
                     })
             }
+            Message::Shuffle => player.and_then(|player| {
+                Some(ClientCommand::Shuffle {
+                    player_id: player.id.clone(),
+                    enabled: !player.shuffle?,
+                })
+            }),
+            Message::Repeat => player.and_then(|player| {
+                Some(ClientCommand::Repeat {
+                    player_id: player.id.clone(),
+                    mode: match player.repeat? {
+                        Repeat::Off => Repeat::Playlist,
+                        Repeat::Playlist => Repeat::Track,
+                        Repeat::Track => Repeat::Off,
+                    },
+                })
+            }),
             Message::SeekChanged(value) => {
                 if player.is_some_and(|player| {
                     player.can_seek
@@ -2090,33 +2619,21 @@ impl App {
                 None
             }
             Message::SeekReleased => {
-                let value = self.seek_draft.take();
-                let target = value.and_then(|value| {
-                    player.and_then(|player| {
-                        Some((
-                            player.id.clone(),
-                            player.track_id.clone()?,
-                            player.duration_us?.max(0),
-                            value,
-                        ))
-                    })
+                let value = self.seek_draft.take()?;
+                let player = player.filter(|player| player.can_seek)?;
+                let track_id = player.track_id.clone()?;
+                let position_us = seek_target_us(player.duration_us?.max(0), value);
+                let at = Instant::now();
+                self.seek_pending = Some(PendingSeek {
+                    position_us,
+                    at,
+                    previous_anchor: self.position_anchor,
                 });
-                target.map(|(player_id, track_id, duration, value)| {
-                    let position_us = seek_target_us(duration, value);
-                    let at = Instant::now();
-                    let previous_anchor = self.position_anchor;
-                    self.seek_pending = Some(PendingSeek {
-                        position_us,
-                        track_id: track_id.clone(),
-                        at,
-                        previous_anchor,
-                    });
-                    self.position_anchor = Some(PositionAnchor { position_us, at });
-                    ClientCommand::Seek {
-                        player_id,
-                        track_id,
-                        position_us,
-                    }
+                self.position_anchor = Some(PositionAnchor { position_us, at });
+                Some(ClientCommand::Seek {
+                    player_id: player.id.clone(),
+                    track_id,
+                    position_us,
                 })
             }
             Message::VolumeChanged(value)
@@ -2161,6 +2678,7 @@ impl App {
                 }),
             Message::VolumeChanged(_)
             | Message::ToggleSettings
+            | Message::ToggleLyrics
             | Message::SelectTransport(_)
             | Message::BrightnessChanged(_) => None,
         }
@@ -2180,7 +2698,12 @@ pub fn message_damage(messages: &[Message]) -> DamageSet {
     let mut damage = DamageSet::default();
     for message in messages {
         match message {
-            Message::Previous | Message::PlayPause | Message::Next => damage.add(DAMAGE_CONTROLS),
+            Message::Previous
+            | Message::PlayPause
+            | Message::Next
+            | Message::Shuffle
+            | Message::Repeat => damage.add(DAMAGE_CONTROLS),
+            Message::ToggleLyrics => damage.add(DAMAGE_DETAILS | DAMAGE_LYRICS_BUTTON),
             Message::SeekChanged(_) | Message::SeekReleased => damage.add(DAMAGE_SEEK),
             Message::VolumeChanged(_) | Message::VolumeReleased => {
                 damage.add(DAMAGE_VOLUME_VALUE);
@@ -2213,7 +2736,7 @@ fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
         return damage;
     };
 
-    if (old.players.len() > 1) != (new.players.len() > 1) {
+    if old.players != new.players {
         damage.add(DAMAGE_HEADER);
     }
     if old.volume_available != new.volume_available {
@@ -2256,7 +2779,11 @@ fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
             {
                 damage.add(DAMAGE_SEEK);
             }
-            if a.can_next != b.can_next || a.can_previous != b.can_previous {
+            if a.can_next != b.can_next
+                || a.can_previous != b.can_previous
+                || a.shuffle != b.shuffle
+                || a.repeat != b.repeat
+            {
                 damage.add(DAMAGE_CONTROLS);
             }
             if a.position_us.is_some() != b.position_us.is_some() {
@@ -2265,6 +2792,39 @@ fn state_damage(old: Option<&State>, new: &State) -> DamageSet {
         }
     }
     damage
+}
+
+// Remember where a touch began. A slider keeps tracking motion even outside its bounds, and
+// Iced keeps that interaction alive across a change of track unless we explicitly end it.
+#[derive(Clone, Copy)]
+pub enum TouchTarget {
+    Seek,
+    PlayerSwitch,
+    Player,
+    Volume,
+    Local,
+}
+
+impl TouchTarget {
+    pub fn still_valid(self, app: &App, next: &State) -> bool {
+        let old = app.state().filter(|_| app.is_connected());
+        let players = old
+            .and_then(|state| state.player.as_ref())
+            .zip(next.player.as_ref());
+        match self {
+            Self::Local => true,
+            Self::Volume => {
+                old.is_some_and(|state| state.volume_available) && next.volume_available
+            }
+            // A replacement player must not inherit a press on the one named in the header.
+            Self::PlayerSwitch => {
+                players.is_some_and(|(a, b)| a.id == b.id)
+                    && old.is_some_and(|state| state.players == next.players)
+            }
+            Self::Player => players.is_some_and(|(a, b)| a.id == b.id),
+            Self::Seek => players.is_some_and(|(a, b)| a.can_seek && b.can_seek && a.same_track(b)),
+        }
+    }
 }
 
 // Offscreen UI surface plus the widget layout snapshot used to compute damage.
@@ -2277,6 +2837,23 @@ pub struct FrameBuffer {
 }
 
 impl FrameBuffer {
+    pub fn touch_target(&self, point: Point) -> TouchTarget {
+        let over = |bounds: Option<Rectangle>| bounds.is_some_and(|area| area.contains(point));
+        if over(self.layout.header) {
+            TouchTarget::PlayerSwitch
+        } else if over(self.layout.settings) {
+            TouchTarget::Local
+        } else if over(self.layout.seek) {
+            TouchTarget::Seek
+        } else if over(self.layout.volume_value) || over(self.layout.mute) {
+            TouchTarget::Volume
+        } else if over(self.layout.controls) {
+            TouchTarget::Player
+        } else {
+            TouchTarget::Local
+        }
+    }
+
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
@@ -2385,4 +2962,22 @@ pub fn draw(
         blit(&frame.pixels, x0, y0, x1, y1);
     }
     cache
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_names_distinguish_instances_only_when_needed() {
+        let players = [
+            "org.mpris.MediaPlayer2.firefox.instance_1_25".to_owned(),
+            "org.mpris.MediaPlayer2.firefox.instance_2_10".to_owned(),
+            "org.mpris.MediaPlayer2.sonora".to_owned(),
+        ];
+        assert_eq!(player_label(&players[0], &players, 230.0), "Firefox #1");
+        assert_eq!(player_label(&players[1], &players, 230.0), "Firefox #2");
+        assert_eq!(player_label(&players[2], &players, 230.0), "Sonora");
+        assert_eq!(player_label(&players[1], &players[1..], 230.0), "Firefox");
+    }
 }

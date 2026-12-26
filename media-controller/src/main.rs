@@ -20,14 +20,15 @@ use iced_runtime::{
 };
 use media_client::{ArtworkFrame, ClientResult, ConnectionConfig, MediaSession, SessionEvent};
 use media_controller::app::{
-    App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen, TransportMode, draw,
-    input_damage, message_damage,
+    App, DamageSet, FrameBuffer, Message, PanelGeometry, SEEK_STEPS, Screen, TouchTarget,
+    TransportMode, draw, input_damage, message_damage,
 };
-use media_protocol::{HostClock, PlayerSnapshot, Repeat, StateSnapshot};
+use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
-const CONTROL_HELP: &str = "commands: toggle, previous, next, mute, volume <0-100>, seek <0-100>";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings|lyrics> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const CONTROL_HELP: &str =
+    "commands: toggle, previous, next, shuffle, repeat, lyrics, mute, volume <0-100>, seek <0-100>";
 
 // Local fixture values make the now-playing layout visible without a host connection.
 const DEMO_POSITION_US: i64 = 42_000_000;
@@ -40,6 +41,8 @@ const DEFAULT_POSITION_INTERVAL_MS: u64 = 500;
 // Keep playback-position redraws at or below ten updates per second.
 const MIN_POSITION_INTERVAL_MS: u64 = 100;
 const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
+// A directory with fonts for scripts that the bundled ones lack.
+const FONT_DIR_ENV: &str = "TF790_FONT_DIR";
 // Tokio stdin reads cannot be cancelled; allow 100 ms for runtime teardown instead of
 // letting an open terminal block SIGTERM after the application's hardware cleanup.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
@@ -215,6 +218,14 @@ impl RenderTarget {
         }
     }
 
+    fn touch_target(&self, point: Point) -> TouchTarget {
+        match self {
+            Self::Ppm(_) => TouchTarget::Local,
+            #[cfg(target_os = "linux")]
+            Self::Framebuffer(target) => target.frame.touch_target(point),
+        }
+    }
+
     fn update(
         &mut self,
         app: &App,
@@ -307,7 +318,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         return Ok(());
     }
-    media_controller::app::load_fonts()?;
+    let extra_fonts = std::env::var_os(FONT_DIR_ENV).map(PathBuf::from);
+    media_controller::app::load_fonts(extra_fonts.as_deref())?;
 
     match command.to_str() {
         Some("--preview") => {
@@ -355,6 +367,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "settings" => {
                     app.handle(Message::ToggleSettings);
                     app.set_brightness(70);
+                }
+                "lyrics" => {
+                    app.apply_lyrics(fixture_lyrics());
+                    app.handle(Message::ToggleLyrics);
                 }
                 _ => {}
             }
@@ -428,7 +444,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
     let mode = match mode {
-        "offline" | "settings" => "playing",
+        "offline" | "settings" | "lyrics" => "playing",
         mode => mode,
     };
     match mode {
@@ -443,7 +459,7 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
         }),
         "playing" => Ok(StateSnapshot {
             player: Some(PlayerSnapshot {
-                id: "example.player".to_owned(),
+                id: "org.mpris.MediaPlayer2.sonora".to_owned(),
                 status: "Playing".to_owned(),
                 title: "Sample track".to_owned(),
                 artist: "Sample artist".to_owned(),
@@ -458,7 +474,10 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
                 shuffle: Some(false),
                 repeat: Some(Repeat::Playlist),
             }),
-            players: vec!["example.player".to_owned()],
+            players: vec![
+                "org.mpris.MediaPlayer2.firefox.instance_1_25".to_owned(),
+                "org.mpris.MediaPlayer2.sonora".to_owned(),
+            ],
             volume: DEMO_VOLUME_PERCENT,
             muted: false,
             volume_available: true,
@@ -470,6 +489,19 @@ fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
         }),
         _ => Err(IoError::new(ErrorKind::InvalidInput, USAGE)),
     }
+}
+
+fn fixture_lyrics() -> Vec<LyricLine> {
+    [
+        (39_000, "This is the line that is being sung now"),
+        (45_000, "The next one is already waiting below it"),
+        (51_000, "And another one after that"),
+    ]
+    .map(|(at_ms, text)| LyricLine {
+        at_ms,
+        text: text.to_owned(),
+    })
+    .to_vec()
 }
 
 fn render_connected_state(
@@ -499,14 +531,31 @@ fn render_connected_state(
         }
         Err(error) => return Err(error.into()),
     };
-    let interval = position_interval()?;
-    let geometry = target.geometry();
+    // A typo in one of these is no reason to leave the unit without a player. A panel says what is
+    // wrong until it connects, and in its log.
+    let mut configuration_error = configuration_error;
+    let mut note = |error: IoError| {
+        if !watch_updates {
+            return Err(error);
+        }
+        tracing::warn!(%error, "using the default instead");
+        configuration_error.get_or_insert_with(|| error.to_string());
+        Ok(())
+    };
+    let interval = match position_interval() {
+        Ok(interval) => interval,
+        Err(error) => {
+            note(error)?;
+            Duration::from_millis(DEFAULT_POSITION_INTERVAL_MS)
+        }
+    };
+    let brightness = target.brightness_percent();
     let mut initial_app = App::new(
         geometry,
         endpoints.selected,
         endpoints.available(),
-        target.brightness_percent().unwrap_or(70),
-        target.brightness_percent().is_some(),
+        brightness.unwrap_or(70),
+        brightness.is_some(),
     );
     initial_app.apply_state(fixture_snapshot("empty")?);
     initial_app.set_connected(false);
@@ -547,7 +596,7 @@ async fn render_connection(
     let mut link_worked = false;
     // The other link gets its turn without delay, but two dead ones are not tried in a busy loop.
     let mut switch_at_once = true;
-    let mut down = false;
+    let mut touch: Option<TouchTarget> = None;
     let mut last_point = None;
     let mut cursor = mouse::Cursor::Unavailable;
     let mut last_position_draw = Instant::now();
@@ -564,6 +613,10 @@ async fn render_connection(
     }
 
     loop {
+        // Lyrics follow the music, not the slower refresh of the seek bar.
+        let next_lyric = current_app
+            .as_ref()
+            .and_then(|app| app.next_lyric_at(Instant::now()));
         tokio::select! {
             result = &mut shutdown => {
                 result?;
@@ -586,7 +639,15 @@ async fn render_connection(
                 Some(SessionEvent::Connected) => link_worked = true,
                 Some(SessionEvent::State(snapshot)) => {
                     if let Some(app) = current_app.as_mut() {
-                        let mut damage = app.apply_state(*snapshot);
+                        let mut damage = DamageSet::default();
+                        if touch.is_some_and(|held| !held.still_valid(app, &snapshot)) {
+                            cancel_touch(&mut target, app);
+                            touch = None;
+                            last_point = None;
+                            cursor = mouse::Cursor::Unavailable;
+                            damage.merge(input_damage());
+                        }
+                        damage.merge(app.apply_state(*snapshot));
                         let key = app.expected_artwork_key();
                         // Only drop the cover when the track genuinely has none. Servers may
                         // re-key the same artwork (a volatile source URL), and clearing on every
@@ -617,7 +678,12 @@ async fn render_connection(
                         }
                     }
                 }
-                Some(SessionEvent::Lyrics(_)) => {}
+                Some(SessionEvent::Lyrics(lines)) => {
+                    if let Some(app) = current_app.as_mut() {
+                        let damage = app.apply_lyrics(lines);
+                        target.render(app, cursor, damage)?;
+                    }
+                }
                 Some(SessionEvent::Artwork(frame)) => {
                     if let Some(app) = current_app.as_mut() {
                         if app.expected_artwork_key().as_deref() == Some(frame.key.as_str()) {
@@ -687,7 +753,7 @@ async fn render_connection(
             } => match device_update {
                 Some(InputUpdate::TouchFrame { x, y, pressed }) => {
                     if target.screen_is_off() {
-                        down = false;
+                        touch = None;
                         last_point = None;
                         cursor = mouse::Cursor::Unavailable;
                         continue;
@@ -700,14 +766,14 @@ async fn render_connection(
                         }));
                     }
                     if let Some(next_down) = pressed
-                        && next_down != down
+                        && next_down != touch.is_some()
                     {
                         events.push(event::Event::Mouse(if next_down {
                             mouse::Event::ButtonPressed(mouse::Button::Left)
                         } else {
                             mouse::Event::ButtonReleased(mouse::Button::Left)
                         }));
-                        down = next_down;
+                        touch = next_down.then(|| target.touch_target(point));
                     }
 
                     if !events.is_empty() {
@@ -733,7 +799,9 @@ async fn render_connection(
                                 if let Message::BrightnessChanged(percent) = message {
                                     if app.brightness_available() {
                                         match target.set_brightness_percent(percent) {
-                                            Ok(()) => app.set_brightness(percent),
+                                            Ok(()) => {
+                                                app.set_brightness(percent);
+                                            }
                                             Err(error) => damage.merge(app.set_error(Some(format!("cannot set display brightness: {error}")))),
                                         }
                                     }
@@ -757,7 +825,7 @@ async fn render_connection(
                                     session.set_config(config);
                                 }
                             }
-                            cursor = if down {
+                            cursor = if touch.is_some() {
                                 mouse::Cursor::Available(point)
                             } else {
                                 mouse::Cursor::Unavailable
@@ -768,18 +836,11 @@ async fn render_connection(
                     }
                 }
                 Some(InputUpdate::ScreenPowerPressed) => {
-                    if down
-                        && let Some(app) = current_app.as_ref()
+                    if touch.take().is_some()
+                        && let Some(app) = current_app.as_mut()
                     {
-                        let release = [event::Event::Mouse(mouse::Event::ButtonReleased(
-                            mouse::Button::Left,
-                        ))];
-                        let _ = target.update(app, &release, mouse::Cursor::Unavailable);
-                        if let Some(app) = current_app.as_mut() {
-                            app.cancel_interaction();
-                        }
+                        cancel_touch(&mut target, app);
                     }
-                    down = false;
                     last_point = None;
                     cursor = mouse::Cursor::Unavailable;
                     if let Err(error) = target.toggle_screen_power()
@@ -794,9 +855,19 @@ async fn render_connection(
                     }
                 }
                 Some(InputUpdate::Error(error)) => {
-                    tracing::warn!(%error, "input device stopped");
+                    tracing::warn!(%error, "input device stopped; reopening it");
                     if let Some(app) = current_app.as_mut() {
-                        let damage = app.set_error(Some(format!("input device stopped: {error}")));
+                        let mut damage = DamageSet::default();
+                        // The end of the touch in progress will never be reported.
+                        if touch.take().is_some() {
+                            cancel_touch(&mut target, app);
+                            damage = DamageSet::full();
+                        }
+                        last_point = None;
+                        cursor = mouse::Cursor::Unavailable;
+                        damage.merge(app.set_error(Some(format!(
+                            "input device stopped, reopening it: {error}"
+                        ))));
                         target.render(app, cursor, damage)?;
                     }
                 }
@@ -805,7 +876,7 @@ async fn render_connection(
             _ = position_updates.tick() => {
                 let now = Instant::now();
                 if let Some(app) = current_app.as_mut() {
-                    let mut damage = app.expire_pending(now);
+                    let mut damage = app.advance(now);
                     let playing = app
                         .state()
                         .and_then(|state| state.player.as_ref())
@@ -827,7 +898,22 @@ async fn render_connection(
                     }
                 }
             },
-            line = input.next_line(), if input_open => match line? {
+            () = async {
+                match next_lyric {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(app) = current_app.as_mut() {
+                    let damage = app.advance(Instant::now());
+                    target.render(app, cursor, damage)?;
+                }
+            },
+            // Commands on stdin are optional: noise on a serial console must not stop the panel.
+            line = input.next_line(), if input_open => match line.unwrap_or_else(|error| {
+                tracing::warn!(%error, "stdin commands stopped");
+                None
+            }) {
                 Some(line) if line.trim().is_empty() => {}
                 Some(line) => {
                     if let Some(app) = current_app.as_mut() {
@@ -857,6 +943,15 @@ async fn render_connection(
     }
 }
 
+// End a touch without acting on it.
+fn cancel_touch(target: &mut RenderTarget, app: &mut App) {
+    let release = [event::Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    ))];
+    let _ = target.update(app, &release, mouse::Cursor::Unavailable);
+    app.cancel_interaction();
+}
+
 async fn shutdown_signal() -> Result<(), IoError> {
     #[cfg(unix)]
     {
@@ -883,6 +978,9 @@ fn parse_control_messages(line: &str) -> Result<Vec<Message>, IoError> {
         (Some("toggle"), None, None) => Ok(vec![Message::PlayPause]),
         (Some("previous"), None, None) => Ok(vec![Message::Previous]),
         (Some("next"), None, None) => Ok(vec![Message::Next]),
+        (Some("shuffle"), None, None) => Ok(vec![Message::Shuffle]),
+        (Some("repeat"), None, None) => Ok(vec![Message::Repeat]),
+        (Some("lyrics"), None, None) => Ok(vec![Message::ToggleLyrics]),
         (Some("mute"), None, None) => Ok(vec![Message::Mute]),
         (Some("volume"), Some(value), None) => {
             let percent = parse_percent(value)?;
