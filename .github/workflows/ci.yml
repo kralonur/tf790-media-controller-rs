@@ -16,6 +16,7 @@ jobs:
       - uses: cachix/install-nix-action@v32
       - run: nix develop -c cargo fmt --all -- --check
       - run: nix develop -c shellcheck -x -P SCRIPTDIR dev/*.sh
+      - run: nix develop -c dev/test-wifi.sh
       - run: nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
       # The end-to-end check starts the runner's own dbus-daemon on a private bus.
       - run: nix develop -c cargo test --locked --workspace

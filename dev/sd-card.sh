@@ -128,16 +128,17 @@ case "$TRANSPORT" in
 esac
 if [ -n "$WIFI_FILE" ]; then
     [ -f "$WIFI_FILE" ] || die "wifi file not found: $WIFI_FILE"
-    grep -q '^ssid=[^[:cntrl:]]' "$WIFI_FILE" || die "$WIFI_FILE has no ssid=NAME line (see --help)"
+    # Windows may put a byte order mark in front of the first line, which the unit skips too.
+    sed '1s/^\xef\xbb\xbf//' "$WIFI_FILE" | grep -q '^ssid=[^[:cntrl:]]' || die "$WIFI_FILE has no ssid=NAME line (see --help)"
     # wpa_supplicant rejects the whole configuration over a passphrase WPA does not allow.
-    psk=$(tr -d '\r' < "$WIFI_FILE" | sed -n '/^psk=/{s/^psk=//p;q;}')
+    psk=$(sed '1s/^\xef\xbb\xbf//' "$WIFI_FILE" | tr -d '\r' | sed -n '/^psk=/{s/^psk=//p;q;}')
     if [ -n "$psk" ] && [[ ! "$psk" =~ ^([[:print:]]{8,63}|[[:xdigit:]]{64})$ ]]; then
         die "the psk in $WIFI_FILE must be 8 to 63 characters, or 64 hex digits (empty for an open network)"
     fi
 fi
 
-# The panel is given one fixed address for the host over the LAN, so default to the address this
-# machine would use to reach the network the panel is joining. --wifi-host overrides it.
+# Default to the address this machine would use to reach the network the panel is joining. --wifi-host
+# overrides it, and may be a name, which keeps working when the address changes.
 if [ -n "$WIFI_FILE" ] && [ -z "$WIFI_HOST" ]; then
     lan_ip=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p') || lan_ip=""
     if [ -n "$lan_ip" ]; then
