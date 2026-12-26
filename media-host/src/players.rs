@@ -4,9 +4,10 @@ use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
+    process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -15,9 +16,10 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use media_protocol::{ClientCommand, PlayerSnapshot, StateSnapshot};
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::Notify,
-    task::JoinSet,
+    task::{AbortHandle, JoinSet},
     time::{Instant, timeout},
 };
 use tracing::warn;
@@ -39,10 +41,27 @@ const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 // Missing PipeWire is retried slowly while MPRIS playback remains usable.
 const VOLUME_RETRY: Duration = Duration::from_secs(5);
+// Reading the volume starts a process. While `pactl` reports changes, read it only after one, and
+// now and then in case a report was missed.
+const VOLUME_RECHECK: Duration = Duration::from_secs(30);
+// Dragging a volume slider reports dozens of changes per second.
+const VOLUME_EVENT_INTERVAL: Duration = Duration::from_millis(100);
+// `pactl` says nothing when it is ready, so keep polling for a moment after starting it.
+const VOLUME_WATCH_SETTLE: Duration = Duration::from_secs(2);
+// Without `pactl`, or while the sound server restarts, look again now and then.
+const VOLUME_WATCH_RETRY: Duration = Duration::from_secs(30);
+// A player that stopped answering is left alone for a while: each attempt to reach it holds up every
+// control on the panel for the whole timeout.
+const UNRESPONSIVE_RETRY: Duration = Duration::from_secs(10);
+// The whole state has to fit in one protocol message, whatever a web page calls its music. None of
+// these limits is near anything real.
+const MAX_PLAYERS: usize = 50;
+const MAX_TRACK_ID_BYTES: usize = 4096;
 // Coalesced signal flags; no unbounded queue of redundant D-Bus notifications.
 const PROPERTIES_CHANGED: u8 = 1;
 const SEEKED: u8 = 2;
 const NAMES_CHANGED: u8 = 4;
+const VOLUME_CHANGED: u8 = 8;
 // zbus bounds each signal stream to 32 pending messages before applying backpressure.
 const SIGNAL_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -57,19 +76,37 @@ enum Policy {
 struct BusEvents {
     flags: AtomicU8,
     wake: Notify,
+    // Whether volume changes are reported, so that they need no polling.
+    volume_watched: AtomicBool,
+}
+
+impl BusEvents {
+    fn report(&self, flag: u8) {
+        self.flags.fetch_or(flag, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
 }
 
 pub struct Players {
     bus: Connection,
     events: Arc<BusEvents>,
     watchers: JoinSet<()>,
+    volume_watcher: AbortHandle,
     policy: Policy,
     current: Option<String>,
     names: Option<Vec<String>>,
+    unresponsive: HashMap<String, Instant>,
     volume: u32,
     muted: bool,
     volume_available: bool,
     volume_retry_at: Option<Instant>,
+    volume_read_at: Option<Instant>,
+}
+
+impl Drop for Players {
+    fn drop(&mut self) {
+        self.volume_watcher.abort();
+    }
 }
 
 pub struct Poll {
@@ -138,22 +175,26 @@ impl Players {
                             continue;
                         }
                     }
-                    events.flags.fetch_or(flag, Ordering::Relaxed);
-                    events.wake.notify_one();
+                    events.report(flag);
                 }
             });
         }
+        // Not one of the watchers above: those end only with the session bus.
+        let volume_watcher = tokio::spawn(watch_volume(Arc::clone(&events))).abort_handle();
         Ok(Self {
             bus,
             events,
             watchers,
+            volume_watcher,
             policy: Policy::Follow,
             current: None,
             names: None,
+            unresponsive: HashMap::new(),
             volume: 0,
             muted: false,
             volume_available: false,
             volume_retry_at: None,
+            volume_read_at: None,
         })
     }
 
@@ -170,6 +211,12 @@ impl Players {
         let flags = self.events.flags.swap(0, Ordering::Relaxed);
         if flags & NAMES_CHANGED != 0 {
             self.names = None;
+            // A restarted player has the same name, but nothing in common with the frozen one.
+            self.unresponsive.clear();
+        }
+        if flags & VOLUME_CHANGED != 0 {
+            self.volume_read_at = None;
+            self.volume_retry_at = None;
         }
         Events {
             seeked: flags & SEEKED != 0,
@@ -181,15 +228,23 @@ impl Players {
         if matches!(&self.policy, Policy::Chosen(name) if !available.contains(name)) {
             self.policy = Policy::Follow;
         }
-        let mut candidates = match &self.policy {
-            Policy::Chosen(id) => vec![id.clone()],
-            Policy::Follow => available.clone(),
-        };
-        // Ask the player on screen first: it stays selected while it plays, and pausing it must not
-        // hand the controls to another idle player that merely sorts earlier.
-        candidates.sort_by_key(|name| Some(name) != self.current.as_ref());
+        // Try a manual choice first, but keep the usual follow order ready if GetAll fails.
+        // Prefer the player on screen to another idle player that merely sorts earlier.
+        let mut candidates: Vec<_> = available.iter().collect();
+        candidates.sort_by_key(|&name| {
+            let manual = matches!(&self.policy, Policy::Chosen(id) if id == name);
+            (!manual, Some(name) != self.current.as_ref())
+        });
         let mut chosen = None;
-        for name in &candidates {
+        for name in candidates {
+            if self
+                .unresponsive
+                .get(name)
+                .is_some_and(|retry_at| Instant::now() < *retry_at)
+            {
+                continue;
+            }
+            let asked_at = Instant::now();
             // GetAll reads a player's metadata, position and capabilities in one round trip.
             // In particular, Position is never cached: MPRIS does not signal ordinary progress.
             let properties = zbus::fdo::PropertiesProxy::new(&self.bus, name.as_str(), PLAYER_PATH)
@@ -200,7 +255,17 @@ impl Players {
                 Ok(properties) => properties,
                 Err(error) => {
                     self.names = None;
-                    warn!(%error, "player is unavailable");
+                    // A player can keep its bus name after losing its controls. Don't send
+                    // the very next tap straight back to a failed selection.
+                    if asked_at.elapsed() >= CONTROL_TIMEOUT
+                        || matches!(self.policy, Policy::Chosen(_))
+                    {
+                        self.unresponsive
+                            .insert(name.clone(), Instant::now() + UNRESPONSIVE_RETRY);
+                    }
+                    // Holding on to it would leave the panel without any player to control.
+                    self.policy = Policy::Follow;
+                    warn!(%name, %error, "player is unavailable");
                     continue;
                 }
             };
@@ -224,7 +289,9 @@ impl Players {
                     source.hash(&mut hash);
                     format!("{:016x}", hash.finish())
                 }),
-                track_id: track_path(&metadata).map(|path| path.to_string()),
+                track_id: track_path(&metadata)
+                    .map(|path| path.to_string())
+                    .filter(|id| id.len() <= MAX_TRACK_ID_BYTES),
                 duration_us: number(&metadata, "mpris:length"),
                 position_us: number(&properties, "Position"),
                 can_seek: boolean(&properties, "CanSeek"),
@@ -235,7 +302,7 @@ impl Players {
             if chosen.is_none() || playing {
                 chosen = Some((snapshot, art_source));
             }
-            if playing {
+            if playing || matches!(self.policy, Policy::Chosen(_)) {
                 break;
             }
         }
@@ -245,10 +312,16 @@ impl Players {
         };
         self.current = player.as_ref().map(|player| player.id.clone());
         self.refresh_volume().await;
+        // Choosing a player that does not answer leads nowhere, so do not offer it.
+        let now = Instant::now();
+        let players = available
+            .into_iter()
+            .filter(|name| self.unresponsive.get(name).is_none_or(|at| *at <= now))
+            .collect();
         Ok(Poll {
             state: StateSnapshot {
                 player,
-                players: available,
+                players,
                 volume: self.volume,
                 muted: self.muted,
                 volume_available: self.volume_available,
@@ -265,6 +338,7 @@ impl Players {
                     bail!("that player is not running");
                 }
                 self.policy = Policy::Chosen(id.to_owned());
+                self.unresponsive.remove(id);
             }
             ClientCommand::Volume { percent } => {
                 if *percent > 100 {
@@ -272,10 +346,12 @@ impl Players {
                 }
                 run_wpctl(&["set-volume", DEFAULT_SINK, &format!("{percent}%")]).await?;
                 self.volume_retry_at = None;
+                self.volume_read_at = None;
             }
             ClientCommand::Mute { muted } => {
                 run_wpctl(&["set-mute", DEFAULT_SINK, if *muted { "1" } else { "0" }]).await?;
                 self.volume_retry_at = None;
+                self.volume_read_at = None;
             }
             ClientCommand::Previous { player_id } | ClientCommand::Next { player_id } => {
                 let proxy = self.player_for(player_id).await?;
@@ -352,12 +428,20 @@ impl Players {
             .filter(|name| name.starts_with(PLAYER_PREFIX) && name != PLAYER_MIRROR)
             .collect();
         names.sort();
+        names.truncate(MAX_PLAYERS);
         self.names = Some(names.clone());
         Ok(names)
     }
 
     async fn refresh_volume(&mut self) {
         if self.volume_retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        if self.events.volume_watched.load(Ordering::Relaxed)
+            && self
+                .volume_read_at
+                .is_some_and(|at| at.elapsed() < VOLUME_RECHECK)
+        {
             return;
         }
         match run_wpctl(&["get-volume", DEFAULT_SINK])
@@ -378,6 +462,7 @@ impl Players {
                 self.muted = muted;
                 self.volume_available = true;
                 self.volume_retry_at = None;
+                self.volume_read_at = Some(Instant::now());
             }
             Err(error) => {
                 if self.volume_retry_at.is_none() {
@@ -387,6 +472,53 @@ impl Players {
                 self.volume_retry_at = Some(Instant::now() + VOLUME_RETRY);
             }
         }
+    }
+}
+
+// Report changes of the default sink. PipeWire's own tools have no command for that, but `pactl`,
+// which works with PipeWire too, does. Without it the volume is polled, as `volume_watched` says.
+async fn watch_volume(events: Arc<BusEvents>) {
+    loop {
+        let child = Command::new("pactl")
+            .arg("subscribe")
+            // The reports are translated otherwise.
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        if let Ok(mut child) = child
+            && let Some(output) = child.stdout.take()
+        {
+            let mut lines = BufReader::new(output).lines();
+            let settled = tokio::time::sleep(VOLUME_WATCH_SETTLE);
+            tokio::pin!(settled);
+            // Keep reading between two reports, so that a burst ends when the changes do.
+            let next_report = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(next_report);
+            let mut changed = false;
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break; };
+                        // The server's own change event is a new default sink.
+                        changed |= line.contains(" on sink #") || line.contains(" on server");
+                    },
+                    () = &mut next_report, if changed => {
+                        changed = false;
+                        events.report(VOLUME_CHANGED);
+                        next_report.as_mut().reset(Instant::now() + VOLUME_EVENT_INTERVAL);
+                    },
+                    () = &mut settled, if !settled.is_elapsed() => {
+                        events.volume_watched.store(true, Ordering::Relaxed);
+                        events.report(VOLUME_CHANGED);
+                    },
+                }
+            }
+        }
+        events.volume_watched.store(false, Ordering::Relaxed);
+        tokio::time::sleep(VOLUME_WATCH_RETRY).await;
     }
 }
 
