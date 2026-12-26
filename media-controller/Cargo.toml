@@ -25,3 +25,9 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "r
 evdev = { workspace = true }
 libc = { workspace = true }
 libloading = { workspace = true }
+
+[dev-dependencies]
+aws-lc-rs = { workspace = true }
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "std"] }

@@ -25,6 +25,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{io::AsyncReadExt, time::timeout};
 use zbus::{ObjectPath, OwnedVariant};
 
+mod mixed_versions;
+
 // Short deadlines catch wedged authentication/command handling without waiting for QUIC's idle timeout.
 const DEADLINE: Duration = Duration::from_secs(8);
 // The client's 15-second idle timeout restarts on the first keep-alive after the host's last packet,

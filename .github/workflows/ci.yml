@@ -19,6 +19,9 @@ jobs:
       - run: nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
       # The end-to-end check starts the runner's own dbus-daemon on a private bus.
       - run: nix develop -c cargo test --locked --workspace
+      - run: nix develop -c cargo build --locked -p media-controller
+      # Exercise the two real binaries together once the panel is built.
+      - run: nix develop -c cargo test --locked --workspace --test end_to_end mixed_versions -- --ignored
 
   # Compiling for the panel can break without any host-side check noticing.
   arm:

@@ -1535,6 +1535,7 @@ dependencies = [
 name = "media-controller"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytemuck",
  "evdev",
  "iced_renderer",
@@ -1546,6 +1547,9 @@ dependencies = [
  "media-client",
  "media-protocol",
  "png",
+ "quinn",
+ "rcgen",
+ "rustls",
  "tiny-skia",
  "tokio",
  "tracing",
