@@ -33,6 +33,9 @@ use crate::{
     lyrics::Lyrics,
 };
 
+mod players;
+use players::PlayerPicker;
+
 // Artwork is requested at the panel layout's square cover size.
 pub const ARTWORK_SIZE: u32 = 372;
 // Text sizes on the design canvas, shared by drawing and measuring.
@@ -333,6 +336,7 @@ impl DamageSet {
 #[derive(Clone, Default)]
 struct LayoutBounds {
     header: Option<Rectangle>,
+    player_picker: bool,
     artwork: Option<Rectangle>,
     details: Option<Rectangle>,
     seek: Option<Rectangle>,
@@ -358,6 +362,8 @@ impl widget::Operation for LayoutBounds {
         self.tagged.push((id.clone(), bounds));
         if id == &Id::new("tf790.header") {
             self.header = Some(bounds);
+        } else if id == &Id::new("tf790.players") {
+            self.player_picker = true;
         } else if id == &Id::new("tf790.artwork") {
             self.artwork = Some(bounds);
         } else if id == &Id::new("tf790.details") {
@@ -464,6 +470,8 @@ pub enum Message {
     VolumeReleased,
     Mute,
     SelectNextPlayer,
+    PlayerPage(Option<usize>),
+    SelectPlayer(String),
     ToggleSettings,
     SelectTransport(TransportMode),
     BrightnessChanged(u32),
@@ -542,6 +550,7 @@ pub struct App {
     background: Vec<u32>,
     artwork: Option<(String, iced_runtime::core::image::Handle)>,
     artwork_from_session: bool,
+    player_picker: Option<PlayerPicker>,
     settings_open: bool,
     transport: TransportMode,
     available_transports: [bool; 2],
@@ -582,6 +591,7 @@ impl App {
             background: background_pixels(geometry, BackdropColors::default()),
             artwork: None,
             artwork_from_session: false,
+            player_picker: None,
             settings_open: false,
             transport,
             available_transports,
@@ -691,6 +701,9 @@ impl App {
             player.position_us = Some(position);
         }
         self.connected = false;
+        if self.player_picker.take().is_some() {
+            damage = DamageSet::full();
+        }
         // Keep displaying the cover, but its URL says nothing about the next host's bytes.
         self.artwork_from_session = false;
         self.seek_draft = None;
@@ -1564,6 +1577,7 @@ fn fitted_in_two(text: &str, size: u32, font: Font, width: f32) -> Vec<String> {
 #[derive(Default)]
 struct TrackLabels {
     player: String,
+    player_action: Option<(String, Message)>,
     title: String,
     artist: String,
     album: Option<String>,
@@ -1576,6 +1590,7 @@ impl TrackLabels {
         let width = screen.details_width();
         Self {
             player: player_label(&player.id, &state.players, 400.0),
+            player_action: players::header_action(state),
             title: fitted(&player.title, TITLE_SIZE, title_font(), width),
             artist: fitted(&player.artist, ARTIST_SIZE, BODY_FONT, width),
             album: player
@@ -1643,6 +1658,21 @@ fn player_label(id: &str, players: &[String], width: f32) -> String {
         label.push_str(&format!(" #{}", index + 1));
     }
     label
+}
+
+// The switch label and the command must always refer to the same player.
+fn next_player(state: &State) -> Option<&str> {
+    let current = &state.player.as_ref()?.id;
+    let [first, second] = state.players.as_slice() else {
+        return None;
+    };
+    if first == current {
+        Some(second)
+    } else if second == current {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 fn rounded_artwork(
@@ -1824,6 +1854,9 @@ impl App {
             .state
             .as_ref()
             .is_some_and(|old| old.players != state.players);
+        if players_changed && self.player_picker.take().is_some() {
+            damage = DamageSet::full();
+        }
         if !same_track || players_changed {
             self.labels = state
                 .player
@@ -1948,6 +1981,7 @@ impl App {
             Some(_) => damage.add(DAMAGE_DETAILS),
             None if now.saturating_duration_since(self.active_at) >= after => {
                 self.settings_open = false;
+                self.player_picker = None;
                 damage = DamageSet::full();
             }
             None => return damage,
@@ -2143,14 +2177,29 @@ impl App {
             ))
         };
 
+        let action = active.and_then(|labels| labels.player_action.as_ref());
         let player_widget: Element<'_, Message, Theme, Renderer> =
-            if self.state.as_ref().is_some_and(|s| s.players.len() > 1) {
+            if let Some((text, message)) = action {
+                let switch = Container::new(label(text, 21).color(accent_color))
+                    .padding([0, 20])
+                    .center_y(46)
+                    .style(move |_| {
+                        iced_widget::container::Style::default()
+                            .background(color(21, 36, 56))
+                            .border(
+                                iced_runtime::core::border::rounded(23)
+                                    .width(1)
+                                    .color(accent_color),
+                            )
+                    });
+                // Keep the old tap target on the current name as well as the explicit action.
                 Button::new(
                     Row::new()
                         .spacing(22)
                         .height(self.screen.header_height())
                         .align_y(Alignment::Center)
-                        .push(player_row),
+                        .push(player_row)
+                        .push(switch),
                 )
                 .padding(0)
                 .style(|_, status| {
@@ -2162,7 +2211,7 @@ impl App {
                         ..Default::default()
                     }
                 })
-                .on_press(Message::SelectNextPlayer)
+                .on_press(message.clone())
                 .into()
             } else {
                 player_row.into()
@@ -2568,7 +2617,25 @@ impl App {
         let base = Container::new(content)
             .width(Length::Fill)
             .height(Length::Fill);
-        if self.settings_open {
+        if let (Some(picker), Some(state)) = (&self.player_picker, &self.state) {
+            // The picker sits over the cover. A tap anywhere else only dismisses it.
+            let dismiss = Button::new("")
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_, _| iced_widget::button::Style::default())
+                .on_press(Message::PlayerPage(None));
+            let menu = opaque(
+                Container::new(picker.view(state, accent))
+                    .width(cover_w)
+                    .height(cover_h),
+            );
+            let overlay = Container::new(menu).padding(iced_runtime::core::Padding {
+                top: top_padding + self.screen.header_height() + header_gap,
+                left: PANEL_MARGIN,
+                ..Default::default()
+            });
+            Stack::new().push(base).push(dismiss).push(overlay).into()
+        } else if self.settings_open {
             let brightness_available = self.brightness_available;
             let mut settings_content = Column::new()
                 .spacing(10)
@@ -2700,6 +2767,7 @@ impl App {
     pub fn handle(&mut self, message: Message) -> Option<ClientCommand> {
         let message = match message {
             Message::ToggleSettings => {
+                self.player_picker = None;
                 self.settings_open = !self.settings_open;
                 return None;
             }
@@ -2707,6 +2775,7 @@ impl App {
                 if self.available_transports[transport.index()] && self.transport != transport {
                     self.transport = transport;
                     self.pending_transport = Some(transport);
+                    self.player_picker = None;
                     self.connected = false;
                     self.state = None;
                     self.lyrics = None;
@@ -2835,22 +2904,22 @@ impl App {
                 .map(|state| ClientCommand::Mute {
                     muted: !state.muted,
                 }),
+            Message::PlayerPage(page) => {
+                self.settings_open = false;
+                self.player_picker =
+                    page.and_then(|page| PlayerPicker::new(self.state.as_ref()?, page));
+                None
+            }
+            Message::SelectPlayer(id) => {
+                let picker = self.player_picker.take()?;
+                (picker.contains(&id) && player.is_some_and(|p| p.id != id))
+                    .then_some(ClientCommand::Select { id })
+            }
             Message::SelectNextPlayer => self
                 .state
                 .as_ref()
-                .filter(|state| !state.players.is_empty())
-                .and_then(|state| {
-                    let current = player.map(|player| player.id.as_str());
-                    let index = state
-                        .players
-                        .iter()
-                        .position(|id| Some(id.as_str()) == current)
-                        .unwrap_or(0);
-                    state
-                        .players
-                        .get((index + 1) % state.players.len())
-                        .map(|id| ClientCommand::Select { id: id.clone() })
-                }),
+                .and_then(next_player)
+                .map(|id| ClientCommand::Select { id: id.to_owned() }),
             Message::VolumeChanged(_)
             | Message::ToggleSettings
             | Message::ToggleLyrics
@@ -2886,6 +2955,7 @@ pub fn message_damage(messages: &[Message]) -> DamageSet {
             }
             Message::Mute => damage.add(DAMAGE_MUTE),
             Message::SelectNextPlayer => damage.add(DAMAGE_HEADER),
+            Message::PlayerPage(_) | Message::SelectPlayer(_) => damage = DamageSet::full(),
             Message::ToggleSettings => {
                 damage.add(DAMAGE_SETTINGS | DAMAGE_VOLUME | DAMAGE_CONTROLS | DAMAGE_ARTWORK);
             }
@@ -3017,7 +3087,7 @@ pub struct FrameBuffer {
 impl FrameBuffer {
     pub fn touch_target(&self, point: Point) -> TouchTarget {
         let over = |bounds: Option<Rectangle>| bounds.is_some_and(|area| area.contains(point));
-        if over(self.layout.header) {
+        if self.layout.player_picker || over(self.layout.header) {
             TouchTarget::PlayerSwitch
         } else if over(self.layout.settings) {
             TouchTarget::Local

@@ -28,7 +28,7 @@ use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot
 use settings::SavedSettings;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|players|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
 const CONTROL_HELP: &str =
     "commands: toggle, previous, next, shuffle, repeat, lyrics, mute, volume <0-100>, seek <0-100>";
 
@@ -401,6 +401,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "offline" => {
                     app.set_connected(false);
                 }
+                "players" => {
+                    app.handle(Message::PlayerPage(Some(0)));
+                }
                 "settings" => {
                     app.handle(Message::ToggleSettings);
                     app.set_brightness(70);
@@ -487,6 +490,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn fixture_snapshot(mode: &str) -> Result<StateSnapshot, IoError> {
+    if mode == "players" {
+        let mut state = fixture_snapshot("playing")?;
+        state.players = ["firefox", "mpv", "sonora", "spotify", "vlc"]
+            .map(|name| format!("org.mpris.MediaPlayer2.{name}"))
+            .into();
+        return Ok(state);
+    }
     let mode = match mode {
         "offline" | "settings" | "lyrics" => "playing",
         mode => mode,

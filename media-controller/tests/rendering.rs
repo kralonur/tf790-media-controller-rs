@@ -118,6 +118,31 @@ fn incremental_frames_match_full_repaints() -> Result<(), Box<dyn std::error::Er
             );
         };
         verify(&app, DamageSet::full());
+        // A different destination needs a fresh label even if the count and current track stay put.
+        state.players.push("org.mpris.MediaPlayer2.sonora".into());
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        state.players[1] = format!("org.mpris.MediaPlayer2.{}", "W".repeat(200));
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        state.players.push("org.mpris.MediaPlayer2.firefox".into());
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        let open = Message::PlayerPage(Some(0));
+        let damage = media_controller::app::message_damage(std::slice::from_ref(&open));
+        assert!(app.handle(open).is_none());
+        verify(&app, damage);
+        // Losing a player dismisses the menu and restores the cover.
+        state.players.pop();
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
+        assert!(
+            app.handle(Message::SelectPlayer(state.players[1].clone()))
+                .is_none()
+        );
+        state.players.pop();
+        let damage = app.apply_state(state.clone());
+        verify(&app, damage);
         // A paused position cannot advance by itself, even within our allowance for clock drift.
         if let Some(player) = state.player.as_mut() {
             player.position_us = Some(43_000_000);
