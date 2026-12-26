@@ -43,10 +43,13 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let players = players::Players::new()
             .await
             .context("cannot reach the session D-Bus; run this inside your desktop session")?;
         stream::serve(config, credentials, players).await
-    })
+    });
+    // A download in progress cannot be cancelled, and must not hold up a restart.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+    result
 }

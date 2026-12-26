@@ -6,16 +6,19 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::digest::{SHA256, digest};
 use media_protocol::{
     ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot,
+    discovery::Discovery,
     framing::{
-        ALPN_PROTOCOL, JsonReader, MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION, write_json,
+        ALPN_PROTOCOL, HOST_STOPPED, JsonReader, MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION,
+        write_json,
     },
 };
 use quinn::{Connection, RecvStream, SendStream};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -43,14 +46,19 @@ const ARTWORK_SIZE_RANGE: std::ops::RangeInclusive<u32> =
 const POSITION_SLACK_US: u64 = 1_000_000;
 // A blocked peer must not retain an application write indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// Telling the panels that the host ends takes one round trip.
+const FAREWELL_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub fn server_config(credentials: &Credentials) -> Result<quinn::ServerConfig> {
+fn server_config(credentials: &Credentials) -> Result<(quinn::ServerConfig, [u8; 32])> {
     let certificates = CertificateDer::pem_file_iter(&credentials.cert)
         .and_then(Iterator::collect::<std::result::Result<Vec<_>, _>>)
         .with_context(|| format!("cannot read {}", credentials.cert.display()))?;
     if certificates.is_empty() {
         bail!("{} contains no certificates", credentials.cert.display());
     }
+    let fingerprint = digest(&SHA256, certificates[0].as_ref())
+        .as_ref()
+        .try_into()?;
     let key = PrivateKeyDer::from_pem_file(&credentials.key)
         .with_context(|| format!("cannot read {}", credentials.key.display()))?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -66,7 +74,7 @@ pub fn server_config(credentials: &Credentials) -> Result<quinn::ServerConfig> {
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
     config.transport_config(Arc::new(transport));
-    Ok(config)
+    Ok((config, fingerprint))
 }
 
 struct CommandRequest {
@@ -75,16 +83,28 @@ struct CommandRequest {
 }
 
 pub async fn serve(config: Config, credentials: Credentials, players: Players) -> Result<()> {
-    let endpoint = quinn::Endpoint::server(server_config(&credentials)?, config.bind)?;
-    info!(address = %endpoint.local_addr()?, "listening");
+    let (server, fingerprint) = server_config(&credentials)?;
+    let endpoint = quinn::Endpoint::server(server, config.bind)?;
+    let address = endpoint.local_addr()?;
+    let _discovery = if address.is_ipv4() && std::env::var("TF790_FIND_HOST").as_deref() != Ok("0")
+    {
+        Discovery::announce(address, &fingerprint)
+            .inspect_err(|error| warn!(%error, "mDNS unavailable; direct connections still work"))
+            .ok()
+    } else {
+        None
+    };
+    info!(%address, "listening");
     let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
     let (states, initial) = watch::channel(None::<Arc<Poll>>);
     drop(initial);
+    let subscribed = Arc::new(Notify::new());
     let mut worker = JoinSet::new();
     worker.spawn(run_players(
         players,
         config.interval,
         states.clone(),
+        Arc::clone(&subscribed),
         receiver,
     ));
     let mut clients = JoinSet::new();
@@ -100,12 +120,17 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
                 let token = Arc::clone(&token);
                 let commands = commands.clone();
                 let states = states.clone();
+                let subscribed = Arc::clone(&subscribed);
                 clients.spawn(async move {
                     let client = timeout(AUTH_TIMEOUT, async {
                         let connection = incoming.await?;
                         Client::connect(connection, &token).await
                     }).await.context("client authentication timed out")??;
-                    client.serve(states.subscribe(), commands).await
+                    // Subscribe before waking the worker. Wait for a new state rather than
+                    // replaying a snapshot that may predate a long stretch with no panels.
+                    let updates = states.subscribe();
+                    subscribed.notify_one();
+                    client.serve(updates, commands).await
                 });
             },
             result = clients.join_next(), if !clients.is_empty() => {
@@ -121,7 +146,11 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
             },
         }
     }
-    endpoint.close(quinn::VarInt::from_u32(0), b"host shutting down");
+    endpoint.close(quinn::VarInt::from_u32(0), HOST_STOPPED);
+    // Without this the program would end before the message leaves, and every panel would keep
+    // showing the last song until the link times out.
+    clients.shutdown().await;
+    let _ = timeout(FAREWELL_TIMEOUT, endpoint.wait_idle()).await;
     // JoinSet aborts and drops every client, artwork worker and D-Bus watcher on exit.
     Ok(())
 }
@@ -139,6 +168,7 @@ async fn run_players(
     mut players: Players,
     interval: Duration,
     states: watch::Sender<Option<Arc<Poll>>>,
+    subscribed: Arc<Notify>,
     mut commands: mpsc::Receiver<CommandRequest>,
 ) -> Result<()> {
     let mut ticks = tokio::time::interval(interval);
@@ -147,6 +177,7 @@ async fn run_players(
         let mut force_sync = false;
         tokio::select! {
             _ = ticks.tick() => {},
+            _ = subscribed.notified() => {},
             result = players.changed() => result?,
             request = commands.recv() => {
                 let Some(request) = request else { return Ok(()); };
@@ -191,7 +222,7 @@ impl Client {
             write_json(
                 &mut send,
                 &ServerMessage::Error {
-                    message: "unauthorized; check TF790_TOKEN".to_owned(),
+                    message: "unauthorized: the PC does not know this panel's token; build its card again".to_owned(),
                 },
             )
             .await?;
@@ -232,10 +263,6 @@ impl Client {
             receiver,
             self.artwork_size,
         ));
-        let initial = states.borrow_and_update().clone();
-        if let Some(poll) = initial {
-            self.send_state(&poll, &artwork_requests).await?;
-        }
         loop {
             tokio::select! {
                 changed = states.changed() => {

@@ -1,25 +1,29 @@
 use std::{
-    env::VarError,
+    env::{self, VarError},
     error::Error,
     io::{Error as IoError, ErrorKind},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
 use media_protocol::{
     ArtworkHeader, AuthRequest, ClientCommand, ServerMessage,
-    framing::{ALPN_PROTOCOL, JsonReader, MAX_ARTWORK_BYTES, MAX_ARTWORK_HEADER_BYTES, write_json},
+    framing::{
+        ALPN_PROTOCOL, HOST_STOPPED, JsonReader, MAX_ARTWORK_BYTES, MAX_ARTWORK_HEADER_BYTES,
+        write_json,
+    },
 };
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
+use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendStream};
 use rustls::{
-    CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    AlertDescription, CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use tokio::io::{AsyncReadExt, BufReader};
 
+mod search;
 mod session;
 
 pub use session::{MediaSession, SessionEvent};
@@ -30,23 +34,30 @@ pub type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync + 'static>>;
 // first unanswered keep-alive restarts the timeout, so a broken link is noticed within twenty.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Enough for a host on bad Wi-Fi, and for one that has moved to another address.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Port zero asks the operating system to allocate an ephemeral local UDP port.
 const CLIENT_BIND_PORT: u16 = 0;
 const HOST_ENV: &str = "TF790_HOST";
 const TOKEN_ENV: &str = "TF790_TOKEN";
 const CERTIFICATE_SHA256_ENV: &str = "TF790_QUIC_CERT_SHA256";
+const FIND_HOST_ENV: &str = "TF790_FIND_HOST";
 const LEGACY_HOST_ENV: &str = "MEDIA_HOST";
 const LEGACY_TOKEN_ENV: &str = "MEDIA_TOKEN";
 const LEGACY_CERTIFICATE_SHA256_ENV: &str = "MEDIA_CERT_SHA256";
 
 #[derive(Clone)]
 pub struct ConnectionConfig {
-    pub remote_addr: SocketAddr,
-    pub server_name: String,
+    pub host: String,
+    pub port: u16,
     pub token: String,
     pub certificate_sha256: [u8; 32],
     pub artwork_width: u32,
     pub artwork_height: u32,
+    /// Whether to look for the host elsewhere on the network when it is not at this address.
+    pub search: bool,
+    /// How long to wait for an answer.
+    pub connect_timeout: Duration,
 }
 
 impl ConnectionConfig {
@@ -67,28 +78,27 @@ impl ConnectionConfig {
             );
         }
         let fingerprint = required_env_from(CERTIFICATE_SHA256_ENV, LEGACY_CERTIFICATE_SHA256_ENV)?;
-        let (remote_addr, server_name) = parse_host(host)?;
+        let (host, port) = parse_host(host)?;
         let certificate_sha256 = parse_fingerprint(&fingerprint)?;
 
         Ok(Self {
-            remote_addr,
-            server_name,
+            host,
+            port,
             token,
             certificate_sha256,
             artwork_width,
             artwork_height,
+            search: env::var(FIND_HOST_ENV).ok().as_deref() != Some("0"),
+            connect_timeout: CONNECT_TIMEOUT,
         })
     }
 
     pub fn with_host(&self, host: &str) -> ClientResult<Self> {
-        let (remote_addr, server_name) = parse_host(host)?;
+        let (host, port) = parse_host(host)?;
         Ok(Self {
-            remote_addr,
-            server_name,
-            token: self.token.clone(),
-            certificate_sha256: self.certificate_sha256,
-            artwork_width: self.artwork_width,
-            artwork_height: self.artwork_height,
+            host,
+            port,
+            ..self.clone()
         })
     }
 }
@@ -112,8 +122,17 @@ pub struct MediaClient {
 
 impl MediaClient {
     pub async fn connect(config: ConnectionConfig) -> ClientResult<Self> {
+        let mut client = Self::open(config.clone()).await?;
+        client.authenticate(config, false).await?;
+        Ok(client)
+    }
+
+    // Discovery may race several addresses. Only authenticate the winner, or a discarded
+    // connection could take the host's one-shot update offer.
+    async fn open(config: ConnectionConfig) -> ClientResult<Self> {
         let tls_config = pinned_client_config(config.certificate_sha256)?;
-        let local_ip = if config.remote_addr.is_ipv6() {
+        let remote_addr = resolve(&config.host, config.port).await?;
+        let local_ip = if remote_addr.is_ipv6() {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         } else {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -123,11 +142,10 @@ impl MediaClient {
         endpoint.set_default_client_config(tls_config);
 
         let connection = endpoint
-            .connect(config.remote_addr, &config.server_name)?
-            .await?;
-        let (mut send, receive) = connection.open_bi().await?;
-        let auth = AuthRequest::new(config.token, config.artwork_width, config.artwork_height);
-        write_json(&mut send, &auth).await?;
+            .connect(remote_addr, &config.host)?
+            .await
+            .map_err(explain)?;
+        let (send, receive) = connection.open_bi().await?;
 
         Ok(Self {
             receive: JsonReader::new(receive),
@@ -137,6 +155,13 @@ impl MediaClient {
         })
     }
 
+    async fn authenticate(&mut self, config: ConnectionConfig, ota: bool) -> ClientResult<()> {
+        let mut auth = AuthRequest::new(config.token, config.artwork_width, config.artwork_height);
+        auth.ota = ota;
+        write_json(&mut self.send, &auth).await?;
+        Ok(())
+    }
+
     pub async fn send_command(&mut self, command: &ClientCommand) -> ClientResult<()> {
         write_json(&mut self.send, command).await?;
         Ok(())
@@ -144,6 +169,17 @@ impl MediaClient {
 
     pub async fn receive_message(&mut self) -> ClientResult<Option<ServerMessage>> {
         Ok(self.receive.receive().await?)
+    }
+
+    /// Why the connection has ended, for whoever looks at the panel.
+    pub fn ending(&self) -> Option<&'static str> {
+        Some(match self.connection.close_reason()? {
+            ConnectionError::ApplicationClosed(close) if close.reason == HOST_STOPPED => {
+                "the media host on the PC was stopped"
+            }
+            ConnectionError::ApplicationClosed(_) => "the PC ended the connection",
+            _ => "the connection to the PC was lost",
+        })
     }
 
     pub fn artwork_receiver(&self) -> ArtworkReceiver {
@@ -196,9 +232,9 @@ impl ArtworkReceiver {
 }
 
 fn required_env_from(primary: &str, legacy: &str) -> ClientResult<String> {
-    let value = match std::env::var(primary) {
+    let value = match env::var(primary) {
         Ok(value) => value,
-        Err(VarError::NotPresent) => match std::env::var(legacy) {
+        Err(VarError::NotPresent) => match env::var(legacy) {
             Ok(value) => value,
             Err(VarError::NotPresent) => {
                 return Err(
@@ -224,7 +260,41 @@ fn required_env_from(primary: &str, legacy: &str) -> ClientResult<String> {
     Ok(value)
 }
 
-fn parse_host(value: &str) -> ClientResult<(SocketAddr, String)> {
+// Look the name up for every connection attempt: at start-up the panel may not be on the network
+// yet, and a PC that got a new address is found again without touching the panel.
+// The library's words for this are an error number and the name of a type.
+fn explain(error: ConnectionError) -> Box<dyn Error + Send + Sync> {
+    // How `PinnedCertVerifier` says no.
+    let refused = quinn::TransportErrorCode::crypto(AlertDescription::AccessDenied.into());
+    match error {
+        ConnectionError::TransportError(error) if error.code == refused => {
+            "this PC has another certificate than the one the panel was paired with; build its card again"
+                .into()
+        }
+        error => error.into(),
+    }
+}
+
+async fn resolve(host: &str, port: u16) -> ClientResult<SocketAddr> {
+    let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| {
+            IoError::new(
+                error.kind(),
+                format!("no PC with the name {host} is known on this network"),
+            )
+        })?
+        .collect();
+    // The host listens on IPv4 unless it is told otherwise, so that is the address to try.
+    addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or(addresses.first())
+        .copied()
+        .ok_or_else(|| IoError::new(ErrorKind::NotFound, format!("{host} has no address")).into())
+}
+
+fn parse_host(value: &str) -> ClientResult<(String, u16)> {
     let authority = value.strip_prefix("quic://").ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
@@ -243,7 +313,7 @@ fn parse_host(value: &str) -> ClientResult<(SocketAddr, String)> {
         .into());
     }
 
-    let (host, _) = authority.rsplit_once(':').ok_or_else(|| {
+    let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
             format!("{HOST_ENV} must include a port"),
@@ -257,11 +327,13 @@ fn parse_host(value: &str) -> ClientResult<(SocketAddr, String)> {
         return Err(IoError::new(ErrorKind::InvalidInput, "host name is empty").into());
     }
 
-    let remote_addr = authority
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| IoError::new(ErrorKind::NotFound, "host did not resolve"))?;
-    Ok((remote_addr, server_name.to_owned()))
+    let port = port.parse().map_err(|_| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{HOST_ENV} has an invalid port: {port}"),
+        )
+    })?;
+    Ok((server_name.to_owned(), port))
 }
 
 fn parse_fingerprint(value: &str) -> ClientResult<[u8; 32]> {

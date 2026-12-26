@@ -41,6 +41,8 @@ const POSITION_INTERVAL_ENV: &str = "TF790_POSITION_INTERVAL_MS";
 // Tokio stdin reads cannot be cancelled; allow 100 ms for runtime teardown instead of
 // letting an open terminal block SIGTERM after the application's hardware cleanup.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+// The other end of a cable answers within milliseconds. Every start without one waits this long.
+const CABLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum InputUpdate {
     TouchFrame {
@@ -101,9 +103,10 @@ impl ConnectionEndpoints {
                     )
                 })?,
         };
-        let initial = ConnectionConfig::from_env_with_host(&host, artwork_width, artwork_height)
-            .map_err(IoError::other)?;
-        let usb = usb_host
+        let mut initial =
+            ConnectionConfig::from_env_with_host(&host, artwork_width, artwork_height)
+                .map_err(IoError::other)?;
+        let mut usb = usb_host
             .as_deref()
             .map(|host| initial.with_host(host).map_err(IoError::other))
             .transpose()?;
@@ -111,6 +114,14 @@ impl ConnectionEndpoints {
             .as_deref()
             .map(|host| initial.with_host(host).map_err(IoError::other))
             .transpose()?;
+        // The cable leads to one PC at one address. A search would find it over Wi-Fi instead.
+        if let Some(usb) = usb.as_mut() {
+            usb.search = false;
+            usb.connect_timeout = CABLE_TIMEOUT;
+            if selected == TransportMode::Usb {
+                initial = usb.clone();
+            }
+        }
 
         Ok(Self {
             initial: Some(initial),
@@ -523,6 +534,10 @@ async fn render_connection(
     let mut current_app = Some(initial_app);
     // Artwork arrives on its own QUIC stream, so it can precede the state that names it.
     let mut pending_artwork: Option<ArtworkFrame> = None;
+    // Whether the link in use has worked since it was last selected.
+    let mut link_worked = false;
+    // The other link gets its turn without delay, but two dead ones are not tried in a busy loop.
+    let mut switch_at_once = true;
     let mut down = false;
     let mut last_point = None;
     let mut cursor = mouse::Cursor::Unavailable;
@@ -557,7 +572,7 @@ async fn render_connection(
                         target.render(app, cursor, damage)?;
                     }
                 }
-                Some(SessionEvent::Connected) => {}
+                Some(SessionEvent::Connected) => link_worked = true,
                 Some(SessionEvent::State(snapshot)) => {
                     if let Some(app) = current_app.as_mut() {
                         let mut damage = app.apply_state(snapshot);
@@ -614,6 +629,30 @@ async fn render_connection(
                     }
                     if let Some(app) = current_app.as_mut() {
                         let mut damage = app.set_connected(false);
+                        // An unplugged cable or an absent network must not strand the panel while
+                        // the other link works. A link that was just lost gets one more try first.
+                        let from = endpoints.selected;
+                        let fallback = if std::mem::take(&mut link_worked) {
+                            switch_at_once = true;
+                            None
+                        } else {
+                            endpoints.select(from.other())
+                        };
+                        let reason = match (fallback, session.as_ref()) {
+                            (Some(config), Some(session)) => {
+                                if switch_at_once {
+                                    session.set_config(config);
+                                } else {
+                                    session.retry_with(config);
+                                }
+                                switch_at_once = !switch_at_once;
+                                damage.merge(app.follow_transport(endpoints.selected));
+                                let reason = reason.unwrap_or_else(|| "no connection".to_owned());
+                                let (from, to) = (from.name(), endpoints.selected.name());
+                                Some(format!("{from}: {reason}. Trying {to}"))
+                            }
+                            _ => reason,
+                        };
                         damage.merge(app.set_error(reason));
                         target.render(app, cursor, damage)?;
                     }
@@ -699,6 +738,8 @@ async fn render_connection(
                                 && let Some(config) = endpoints.select(transport)
                             {
                                 pending_artwork = None;
+                                link_worked = false;
+                                switch_at_once = true;
                                 if let Some(session) = session.as_ref() {
                                     session.set_config(config);
                                 }

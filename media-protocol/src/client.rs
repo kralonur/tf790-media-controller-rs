@@ -7,6 +7,9 @@ pub struct AuthRequest {
     pub token: String,
     pub artwork_width: u32,
     pub artwork_height: u32,
+    /// Only an installed panel with local confirmation can accept an update stream.
+    #[serde(default)]
+    pub ota: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,6 +25,7 @@ impl AuthRequest {
             token: token.into(),
             artwork_width,
             artwork_height,
+            ota: false,
         }
     }
 }

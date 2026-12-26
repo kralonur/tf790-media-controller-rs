@@ -1,4 +1,5 @@
 mod client;
+pub mod discovery;
 pub mod framing;
 mod server;
 

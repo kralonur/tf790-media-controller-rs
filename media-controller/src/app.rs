@@ -377,6 +377,20 @@ impl TransportMode {
             Self::Wifi => 1,
         }
     }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Usb => Self::Wifi,
+            Self::Wifi => Self::Usb,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Wifi => "Wi-Fi",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +503,15 @@ impl App {
 
     pub fn selected_transport(&self) -> TransportMode {
         self.transport
+    }
+
+    /// Show that the other link is being tried. It leads to the same host, so the last known track
+    /// stays on screen, unlike after a choice made in the settings.
+    pub fn follow_transport(&mut self, transport: TransportMode) -> DamageSet {
+        self.transport = transport;
+        let mut damage = DamageSet::default();
+        damage.add(DAMAGE_HEADER | DAMAGE_SETTINGS);
+        damage
     }
 
     pub fn take_pending_transport(&mut self) -> Option<TransportMode> {

@@ -18,6 +18,8 @@ pub const MIN_ARTWORK_DIMENSION: u32 = 32;
 pub const MAX_ARTWORK_DIMENSION: u32 = 2048;
 // Both peers negotiate this existing application protocol over TLS.
 pub const ALPN_PROTOCOL: &[u8] = b"tf790-media/2";
+// What the host closes every connection with when it ends, so that the panel can say so.
+pub const HOST_STOPPED: &[u8] = b"host shutting down";
 
 pub struct JsonReader<R> {
     frames: FramedRead<R, LinesCodec>,

@@ -6,12 +6,12 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::{ArtworkFrame, ClientResult, ConnectionConfig, MediaClient};
+use crate::{ArtworkFrame, ClientResult, ConnectionConfig, search::Search};
 
 // Retry transient failures after two seconds, without spinning on an unavailable host.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
-// Bound both the handshake and the wait for the first authenticated state.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// The first authenticated state may take longer: the host first asks its players.
+const FIRST_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 // Four events cap queued two-megabyte artwork frames on the 256 MB panel.
 const EVENT_QUEUE_CAPACITY: usize = 4;
 // Queue short control bursts without retaining an unlimited backlog of stale commands.
@@ -26,22 +26,56 @@ pub enum SessionEvent {
     Disconnected(Option<String>),
 }
 
+// Where to connect, and whether to do so at once or at the next regular attempt. Every new target
+// has a higher number, which its events carry.
+#[derive(Clone)]
+struct Target {
+    config: ConnectionConfig,
+    at_once: bool,
+    number: u64,
+}
+
+#[derive(Clone)]
+struct Events {
+    sender: mpsc::Sender<(u64, SessionEvent)>,
+    number: u64,
+}
+
+impl Events {
+    async fn send(&self, event: SessionEvent) -> Result<(), ()> {
+        self.sender.send((self.number, event)).await.map_err(|_| ())
+    }
+
+    async fn closed(&self) {
+        self.sender.closed().await;
+    }
+}
+
 pub struct MediaSession {
     commands: mpsc::Sender<ClientCommand>,
-    config: watch::Sender<ConnectionConfig>,
-    events: mpsc::Receiver<SessionEvent>,
+    target: watch::Sender<Target>,
+    events: mpsc::Receiver<(u64, SessionEvent)>,
     task: JoinHandle<()>,
 }
 
 impl MediaSession {
     pub fn spawn(config: ConnectionConfig) -> Self {
         let (commands, command_receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let (config_sender, config_receiver) = watch::channel(config.clone());
-        let (event_sender, events) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-        let task = tokio::spawn(run(config, config_receiver, command_receiver, event_sender));
+        let (target, target_receiver) = watch::channel(Target {
+            config: config.clone(),
+            at_once: true,
+            number: 0,
+        });
+        let (sender, events) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let task = tokio::spawn(run(
+            config,
+            target_receiver,
+            command_receiver,
+            Events { sender, number: 0 },
+        ));
         Self {
             commands,
-            config: config_sender,
+            target,
             events,
             task,
         }
@@ -62,12 +96,36 @@ impl MediaSession {
         })
     }
 
+    /// Drop any current connection and connect here instead.
     pub fn set_config(&self, config: ConnectionConfig) {
-        self.config.send_replace(config);
+        self.set_target(config, true);
     }
 
+    /// After a `Disconnected`, make the next attempt here. It still waits for the usual delay, so
+    /// alternating between two dead links does not turn into a busy loop.
+    pub fn retry_with(&self, config: ConnectionConfig) {
+        self.set_target(config, false);
+    }
+
+    fn set_target(&self, config: ConnectionConfig, at_once: bool) {
+        self.target.send_modify(|target| {
+            *target = Target {
+                config,
+                at_once,
+                number: target.number + 1,
+            };
+        });
+    }
+
+    /// The next event of the current target. What the one before it left in the queue is dropped:
+    /// its failure must not be taken for a failure of the link that replaced it.
     pub async fn receive(&mut self) -> Option<SessionEvent> {
-        self.events.recv().await
+        loop {
+            let (number, event) = self.events.recv().await?;
+            if number == self.target.borrow().number {
+                return Some(event);
+            }
+        }
     }
 }
 
@@ -79,34 +137,37 @@ impl Drop for MediaSession {
 
 async fn run(
     mut config: ConnectionConfig,
-    mut config_changes: watch::Receiver<ConnectionConfig>,
+    mut targets: watch::Receiver<Target>,
     mut commands: mpsc::Receiver<ClientCommand>,
-    events: mpsc::Sender<SessionEvent>,
+    mut events: Events,
 ) {
+    let mut search = Search::default();
     loop {
         if events.send(SessionEvent::Connecting).await.is_err() {
             return;
         }
         // Never replay commands from a dead connection against a newly selected player.
         while commands.try_recv().is_ok() {}
+        let attempted = config.clone();
         let connection =
-            tokio::time::timeout(CONNECT_TIMEOUT, MediaClient::connect(config.clone()));
+            tokio::time::timeout(attempted.connect_timeout, search.connect(attempted, false));
         tokio::pin!(connection);
         let mut client = tokio::select! {
             result = &mut connection => match result.unwrap_or_else(|_| {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out; check the endpoint and network").into())
+                let port = config.port;
+                Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer from the PC; is the media host running there, and UDP port {port} open?")).into())
             }) {
                 Ok(client) => client,
                 Err(error) => {
                     let reason = error.to_string();
                     if events.send(SessionEvent::Disconnected(Some(reason))).await.is_err()
-                        || !wait_to_retry(&mut config, &mut config_changes).await { return; }
+                        || !wait_to_retry(&mut config, &mut events.number, &mut targets).await { return; }
                     continue;
                 }
             },
-            changed = config_changes.changed() => {
+            changed = targets.changed() => {
                 if changed.is_err() { return; }
-                config = config_changes.borrow_and_update().clone();
+                Target { config, number: events.number, .. } = targets.borrow_and_update().clone();
                 continue;
             },
             () = events.closed() => return,
@@ -114,10 +175,10 @@ async fn run(
 
         // A separate task owns each in-flight artwork read. JoinSet aborts it on every exit,
         // including dropping the session, so select cancellation cannot lose a cover stream.
-        let mut artwork_tasks = JoinSet::new();
+        let mut transfers = JoinSet::new();
         let mut artwork = client.artwork_receiver();
         let artwork_events = events.clone();
-        artwork_tasks.spawn(async move {
+        transfers.spawn(async move {
             while let Ok(frame) = artwork.receive_next().await {
                 if artwork_events
                     .send(SessionEvent::Artwork(frame))
@@ -128,7 +189,7 @@ async fn run(
                 }
             }
         });
-        let first_state_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let first_state_deadline = tokio::time::Instant::now() + FIRST_STATE_TIMEOUT;
         let mut connected = false;
         let mut reason = None;
         let mut config_changed = false;
@@ -148,7 +209,10 @@ async fn run(
                     },
                     Ok(Some(ServerMessage::Error { message })) => { reason = Some(message); break; },
                     Ok(None) => break,
-                    Err(error) => { reason = Some(error.to_string()); break; },
+                    Err(error) => {
+                        reason = Some(client.ending().map_or_else(|| error.to_string(), str::to_owned));
+                        break;
+                    },
                 },
                 command = commands.recv() => match command {
                     Some(command) if connected => {
@@ -160,9 +224,9 @@ async fn run(
                     Some(_) => {},
                     None => return,
                 },
-                changed = config_changes.changed() => {
+                changed = targets.changed() => {
                     if changed.is_err() { return; }
-                    config = config_changes.borrow_and_update().clone();
+                    Target { config, number: events.number, .. } = targets.borrow_and_update().clone();
                     config_changed = true;
                     break;
                 },
@@ -173,7 +237,7 @@ async fn run(
                 () = events.closed() => return,
             }
         }
-        drop(artwork_tasks);
+        drop(transfers);
         drop(client);
         // Switching endpoints is not a failure: Connecting follows at once, and a Disconnected
         // without a reason would erase the UI's own message about the switch.
@@ -184,7 +248,7 @@ async fn run(
             .send(SessionEvent::Disconnected(reason))
             .await
             .is_err()
-            || !wait_to_retry(&mut config, &mut config_changes).await
+            || !wait_to_retry(&mut config, &mut events.number, &mut targets).await
         {
             return;
         }
@@ -193,14 +257,24 @@ async fn run(
 
 async fn wait_to_retry(
     config: &mut ConnectionConfig,
-    changes: &mut watch::Receiver<ConnectionConfig>,
+    number: &mut u64,
+    targets: &mut watch::Receiver<Target>,
 ) -> bool {
-    tokio::select! {
-        () = tokio::time::sleep(RECONNECT_DELAY) => true,
-        changed = changes.changed() => {
-            if changed.is_err() { false } else {
-                *config = changes.borrow_and_update().clone();
-                true
+    let delay = tokio::time::sleep(RECONNECT_DELAY);
+    tokio::pin!(delay);
+    loop {
+        tokio::select! {
+            () = &mut delay => return true,
+            changed = targets.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+                let target = targets.borrow_and_update().clone();
+                *config = target.config;
+                *number = target.number;
+                if target.at_once {
+                    return true;
+                }
             }
         }
     }
