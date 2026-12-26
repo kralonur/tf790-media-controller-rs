@@ -24,6 +24,7 @@ jobs:
       - run: nix develop -c cargo build --locked -p media-controller
       # Exercise the two real binaries together once the panel is built.
       - run: nix develop -c cargo test --locked --workspace --test end_to_end mixed_versions -- --ignored
+      - run: nix develop -c dev/test-flash.sh
 
   # Compiling for the panel can break without any host-side check noticing.
   arm:

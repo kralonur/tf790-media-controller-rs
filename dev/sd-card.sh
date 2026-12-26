@@ -381,6 +381,11 @@ mformat -i "$TARGET" -F -v TF790 -T $((SIZE_MB * 2048))
 # ------------------------------------------------------------------ payload
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tf790-card.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+FIRMWARE_MD5=""
+if [ -n "$FIRMWARE" ]; then
+    FIRMWARE_MD5=$(md5sum < "$FIRMWARE")
+    FIRMWARE_MD5=${FIRMWARE_MD5%% *}
+fi
 
 # Back up the current rootfs first, bring up the USB link, then (only with --firmware) write
 # and verify the new rootfs. The link alone does not prove the client or flash succeeded.
@@ -394,22 +399,48 @@ trap 'rm -rf "$WORK"' EXIT
     # Back up the current rootfs before this card can change it. On a previously flashed unit
     # the dump is NOT stock; retain the original stock backup separately.
     cat <<'EOF'
+# Is $2 really a copy of $1? Reading it back in here would only show what the kernel remembers of
+# writing it, so the client compares what the card or the flash holds. 0: yes, 3: no, anything else:
+# it could not be checked.
+verify_copy() { /mnt/extsd/loader /mnt/extsd/client --verify-copy "$1" "$2"; }
+
 # Each backup gets its final name only once it is complete, so one cut short by a power loss is
-# taken again on the next boot instead of being mistaken for a good one.
-if [ ! -f /mnt/extsd/stock-rootfs.bin ]; then
+# taken again on the next boot instead of being mistaken for a good one. Without a good backup
+# nothing is flashed, but the USB link still comes up: it is the way to find out what went wrong.
+backup_ok=1
+if [ ! -f /mnt/extsd/stock-rootfs.bin ] && [ -f /mnt/extsd/stock-rootfs.unchecked ]; then
+    # Taking it again could replace a good backup by one of a firmware that was flashed since.
+    echo "stock-rootfs.unchecked is there; copy it to a PC and delete it to take the backup again"
+    backup_ok=0
+elif [ ! -f /mnt/extsd/stock-rootfs.bin ]; then
     echo "backing up the current rootfs (12.4 MB)"
-    if ! dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.part bs=1024 count=12416; then
-        echo "backup failed; refusing to flash"
-        rm -f /mnt/extsd/stock-rootfs.part
-        exit 1
+    if dd if=/dev/mtdblock2 of=/mnt/extsd/stock-rootfs.part bs=1024 count=12416; then
+        sync
+        verify_copy /dev/mtdblock2 /mnt/extsd/stock-rootfs.part
+        checked=$?
+    else
+        checked=3
+        echo "backup failed (is the card full?)"
     fi
-    sync
-    mv /mnt/extsd/stock-rootfs.part /mnt/extsd/stock-rootfs.bin
+    case "$checked" in
+        0) mv /mnt/extsd/stock-rootfs.part /mnt/extsd/stock-rootfs.bin ;;
+        3)
+            echo "there is no good backup"
+            rm -f /mnt/extsd/stock-rootfs.part
+            backup_ok=0
+            ;;
+        *)
+            # Still better than none, but not good enough to overwrite the original.
+            echo "the backup could not be checked (status $checked); keeping it as stock-rootfs.unchecked"
+            mv /mnt/extsd/stock-rootfs.part /mnt/extsd/stock-rootfs.unchecked
+            backup_ok=0
+            ;;
+    esac
     sync
 fi
-if [ "$(wc -c < /mnt/extsd/stock-rootfs.bin)" != 12713984 ]; then
-    echo "backup has the wrong size; refusing to flash"
-    exit 1
+if [ "$backup_ok" = 1 ] && [ "$(wc -c < /mnt/extsd/stock-rootfs.bin)" != 12713984 ]; then
+    echo "stock-rootfs.bin has the wrong size; delete it to take the backup again"
+    backup_ok=0
 fi
 
 # The licensed projection libraries are not in any firmware download, and losing them is silent:
@@ -491,27 +522,36 @@ if [ -f "\$IMG" ]; then
         sync
         exit 1
     }
+    [ "\$backup_ok" = 1 ] || flash_failed "no good backup of the current rootfs"
+    # It may be from an earlier start, and cards wear out.
+    verify_copy /mnt/extsd/stock-rootfs.bin /mnt/extsd/stock-rootfs.bin \\
+        || flash_failed "the backup on this card cannot be read"
+    # The next start would complete a half-finished one with files of the new firmware.
+    [ -d /mnt/extsd/keep ] || flash_failed "the projection libraries are not backed up"
     [ "\$(wc -c < "\$IMG")" = $ROOTFS_CAPACITY ] || flash_failed "wrong image size"
+    # Taken on the PC when this card was built. Comparing the card only with itself would write a
+    # damaged copy and then report it as verified.
+    expected=$FIRMWARE_MD5
     checksum=\$(md5sum "\$IMG") || flash_failed "cannot read image"
     set -- \$checksum
-    expected=\$1
+    [ "\$1" = "\$expected" ] || flash_failed "the image on this card is damaged; build the card again"
+    # Without this check nobody would know whether the unit still starts, so try it out first. It also
+    # shows that the client on this card runs on this unit.
+    verify_copy "\$IMG" "\$IMG" || flash_failed "cannot check a write on this unit; nothing was written"
     echo "WRITING: md5 \$expected" > "\$STATUS" || { echo "cannot write flash status; refusing to flash"; exit 1; }
     sync
     echo "writing \$IMG to mtd2"
-    # Read back each attempt; never treat a failed write, read or checksum as a match.
-    retry=3
-    while [ \$retry -gt 0 ]; do
-        retry=\$((retry - 1))
-        dd if="\$IMG" of=/dev/mtdblock2 bs=1024 count=$ROOTFS_CAPACITY_KB || flash_failed "write error"
-        sync
-        dd if=/dev/mtdblock2 of=/tmp/mtd2.check bs=1024 count=$ROOTFS_CAPACITY_KB 2>/dev/null || flash_failed "read-back error"
-        checksum=\$(md5sum /tmp/mtd2.check) || flash_failed "read-back checksum error"
-        rm -f /tmp/mtd2.check
-        set -- \$checksum
-        [ "\$1" = "\$expected" ] && break
-        echo "mtd2 does not match \$IMG after the write, retrying (\$retry left)"
+    # Compare each attempt with what the flash holds, and never treat a failed write or read as good.
+    verified=0
+    for attempt in 1 2 3; do
+        if dd if="\$IMG" of=/dev/mtdblock2 bs=1024 count=$ROOTFS_CAPACITY_KB && sync \\
+            && verify_copy "\$IMG" /dev/mtdblock2; then
+            verified=1
+            break
+        fi
+        echo "attempt \$attempt: mtd2 does not hold \$IMG"
     done
-    [ "\$1" = "\$expected" ] || flash_failed "mtd2 does not match \$IMG"
+    [ "\$verified" = 1 ] || flash_failed "mtd2 does not match the image"
     echo "flash verified: mtd2 matches \$IMG"
     # A card left in must not flash again on the next boot. Confirm removal before success.
     rm -f "\$IMG" && [ ! -e "\$IMG" ] || flash_failed "could not remove image from card"

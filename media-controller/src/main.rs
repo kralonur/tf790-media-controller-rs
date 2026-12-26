@@ -6,6 +6,8 @@ mod input;
 mod layer;
 mod preview;
 mod settings;
+#[cfg(target_os = "linux")]
+mod verify;
 
 use std::{
     error::Error,
@@ -28,7 +30,7 @@ use media_protocol::{HostClock, LyricLine, PlayerSnapshot, Repeat, StateSnapshot
 use settings::SavedSettings;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|players|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev";
+const USAGE: &str = "usage: tf790-media-controller --preview <empty|playing|offline|players|settings|lyrics|clock> <output.ppm> [cover.png] | --fbdev <empty|playing> | --connect <output.ppm> | --watch <output.ppm> | --watch-fbdev | --verify-copy <source> <copy>";
 const CONTROL_HELP: &str =
     "commands: toggle, previous, next, shuffle, repeat, lyrics, mute, volume <0-100>, seek <0-100>";
 
@@ -51,6 +53,10 @@ const FONT_DIR_ENV: &str = "TF790_FONT_DIR";
 // Tokio stdin reads cannot be cancelled; allow 100 ms for runtime teardown instead of
 // letting an open terminal block SIGTERM after the application's hardware cleanup.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+// Exit status of --verify-copy; every other failure is 1.
+#[cfg(target_os = "linux")]
+const COPY_DIFFERS: i32 = 3;
+
 // The other end of a cable answers within milliseconds. Every start without one waits this long.
 const CABLE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -353,6 +359,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::io::stdout().lock(),
             "{USAGE}\n\n{CONTROL_HELP}\nConfiguration: docs/configuration.md"
         )?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if command.to_str() == Some("--verify-copy") {
+        let (Some(source), Some(copy), None) = (args.next(), args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        // The card's script tells a copy that differs from a check that could not be made.
+        if let Some(position) = verify::first_difference(source.as_ref(), copy.as_ref())? {
+            eprintln!("the copy differs from byte {position} on");
+            std::process::exit(COPY_DIFFERS);
+        }
         return Ok(());
     }
     let extra_fonts = std::env::var_os(FONT_DIR_ENV).map(PathBuf::from);
