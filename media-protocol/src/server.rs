@@ -4,7 +4,20 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     State(Box<StateSnapshot>),
-    Error { message: String },
+    Error {
+        message: String,
+    },
+    /// Timed lyrics for the track in the last state, in order. Nothing is sent when there are none.
+    Lyrics {
+        lines: Vec<LyricLine>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LyricLine {
+    pub at_ms: u32,
+    /// Empty for a passage without words.
+    pub text: String,
 }
 
 /// The host's local time when the message was sent. The panel has no clock of its own.

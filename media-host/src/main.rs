@@ -7,6 +7,7 @@
 mod artwork;
 mod config;
 mod credentials;
+mod lyrics;
 mod players;
 mod stream;
 

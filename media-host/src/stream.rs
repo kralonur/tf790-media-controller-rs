@@ -8,7 +8,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::digest::{SHA256, digest};
 use media_protocol::{
-    ArtworkHeader, AuthRequest, ClientCommand, HostClock, ServerMessage, StateSnapshot,
+    ArtworkHeader, AuthRequest, ClientCommand, HostClock, LyricLine, PlayerSnapshot, ServerMessage,
+    StateSnapshot,
     discovery::Discovery,
     framing::{
         ALPN_PROTOCOL, HOST_STOPPED, JsonReader, MAX_ARTWORK_DIMENSION, MIN_ARTWORK_DIMENSION,
@@ -28,6 +29,7 @@ use super::{
     artwork,
     config::Config,
     credentials::Credentials,
+    lyrics::{self, Library},
     players::{Players, Poll},
 };
 
@@ -54,6 +56,14 @@ const ARTWORK_ATTEMPT_DELAYS: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(4),
     Duration::from_secs(15),
+];
+
+// Ask the online library only for a track that is still there after a moment, not for each one that
+// is skipped, and a few more times if it cannot be reached.
+const LYRICS_ATTEMPT_DELAYS: [Duration; 3] = [
+    Duration::from_millis(700),
+    Duration::from_secs(4),
+    Duration::from_secs(20),
 ];
 
 fn server_config(credentials: &Credentials) -> Result<(quinn::ServerConfig, [u8; 32])> {
@@ -116,6 +126,7 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
     ));
     let mut clients = JoinSet::new();
     let token: Arc<str> = credentials.token.into();
+    let library = Arc::new(Library::default());
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
@@ -128,6 +139,7 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
                 let commands = commands.clone();
                 let states = states.clone();
                 let subscribed = Arc::clone(&subscribed);
+                let library = Arc::clone(&library);
                 clients.spawn(async move {
                     let client = timeout(AUTH_TIMEOUT, async {
                         let connection = incoming.await?;
@@ -137,7 +149,7 @@ pub async fn serve(config: Config, credentials: Credentials, players: Players) -
                     // replaying a snapshot that may predate a long stretch with no panels.
                     let updates = states.subscribe();
                     subscribed.notify_one();
-                    client.serve(updates, commands).await
+                    client.serve(updates, commands, library).await
                 });
             },
             result = clients.join_next(), if !clients.is_empty() => {
@@ -214,7 +226,11 @@ struct Client {
     send: SendStream,
     receive: JsonReader<RecvStream>,
     artwork_size: (u32, u32),
+    wants_lyrics: bool,
     jpeg: bool,
+    // What lyrics were asked for last, and a number that tells its answer from late ones.
+    lyrics_track: Option<(PlayerSnapshot, lyrics::Source)>,
+    lyrics_number: u64,
     sync: Sync,
 }
 
@@ -257,7 +273,10 @@ impl Client {
             send,
             receive,
             artwork_size,
+            wants_lyrics: auth.lyrics,
             jpeg: auth.jpeg,
+            lyrics_track: None,
+            lyrics_number: 0,
             sync: Sync::default(),
         })
     }
@@ -266,7 +285,12 @@ impl Client {
         mut self,
         mut states: watch::Receiver<Option<Arc<Poll>>>,
         commands: mpsc::Sender<CommandRequest>,
+        library: Arc<Library>,
     ) -> Result<()> {
+        let (lyrics_requests, lyrics_receiver) = watch::channel(None);
+        let (lyrics_sender, mut found_lyrics) = mpsc::channel(1);
+        let mut lyrics_worker = JoinSet::new();
+        lyrics_worker.spawn(run_lyrics(library, lyrics_receiver, lyrics_sender));
         let (artwork_requests, receiver) = watch::channel(None);
         let mut artwork_worker = JoinSet::new();
         artwork_worker.spawn(run_artwork(
@@ -281,7 +305,14 @@ impl Client {
                     changed.context("player worker stopped")?;
                     let poll = states.borrow_and_update().clone();
                     if let Some(poll) = poll {
-                        self.send_state(&poll, &artwork_requests).await?;
+                        self.send_state(&poll, &artwork_requests, &lyrics_requests).await?;
+                    }
+                },
+                Some((number, lines)) = found_lyrics.recv() => {
+                    // The client applies lyrics to the last state it received, so an answer for an
+                    // earlier track must not follow a newer one.
+                    if number == self.lyrics_number {
+                        self.send_frame(&ServerMessage::Lyrics { lines }).await?;
                     }
                 },
                 command = self.receive.receive::<ClientCommand>() => {
@@ -312,10 +343,41 @@ impl Client {
         &mut self,
         poll: &Poll,
         artwork: &watch::Sender<Option<ArtworkRequest>>,
+        lyrics: &watch::Sender<Option<LyricsRequest>>,
     ) -> Result<()> {
-        let Some(mut state) = self.sync.decide(&poll.state, Instant::now()) else {
-            return Ok(());
+        if let Some(state) = self.sync.decide(&poll.state, Instant::now()) {
+            self.send_changed_state(state, poll, artwork).await?;
+        }
+        // Not only with a state: a player may name the file or the lyrics after the track.
+        let wanted = poll.state.player.as_ref();
+        let known = match (&self.lyrics_track, wanted) {
+            (Some((track, source)), Some(player)) => {
+                track.same_track(player) && *source == poll.lyrics_source
+            }
+            (known, wanted) => known.is_none() && wanted.is_none(),
         };
+        if self.wants_lyrics && !known {
+            self.lyrics_number += 1;
+            self.lyrics_track = wanted.map(|player| (player.clone(), poll.lyrics_source.clone()));
+            lyrics.send_replace(
+                self.lyrics_track
+                    .clone()
+                    .map(|(track, source)| LyricsRequest {
+                        number: self.lyrics_number,
+                        track,
+                        source,
+                    }),
+            );
+        }
+        Ok(())
+    }
+
+    async fn send_changed_state(
+        &mut self,
+        mut state: StateSnapshot,
+        poll: &Poll,
+        artwork: &watch::Sender<Option<ArtworkRequest>>,
+    ) -> Result<()> {
         state.clock = Some(clock());
         self.send_frame(&ServerMessage::State(Box::new(state.clone())))
             .await?;
@@ -333,7 +395,8 @@ impl Client {
     async fn send_error(&mut self, message: &str) -> Result<()> {
         // A command error is not a connection failure; authenticated clients keep streaming.
         self.send_frame(&ServerMessage::Error {
-            message: message.to_owned(),
+            // Players word some of these.
+            message: lyrics::cut(message.to_owned()),
         })
         .await
     }
@@ -513,6 +576,84 @@ async fn run_artwork(
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct LyricsRequest {
+    number: u64,
+    track: PlayerSnapshot,
+    source: lyrics::Source,
+}
+
+async fn run_lyrics(
+    library: Arc<Library>,
+    mut requests: watch::Receiver<Option<LyricsRequest>>,
+    found: mpsc::Sender<(u64, Vec<LyricLine>)>,
+) {
+    // The track whose lyrics the panel may be showing.
+    let mut shown: Option<PlayerSnapshot> = None;
+    while requests.changed().await.is_ok() {
+        let Some(request) = requests.borrow_and_update().clone() else {
+            continue;
+        };
+        // A new track takes the old lyrics off the panel by itself. But a player that names the
+        // file after the track had the previous song's file for a moment.
+        let replaces = shown
+            .take()
+            .is_some_and(|track| track.same_track(&request.track));
+        if replaces && found.send((request.number, Vec::new())).await.is_err() {
+            return;
+        }
+        // A newer track needs its lyrics now, however long this one's still take.
+        let lines = tokio::select! {
+            changed = requests.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                requests.mark_changed();
+                continue;
+            },
+            lines = search(&library, &request) => lines,
+        };
+        if !lines.is_empty() {
+            shown = Some(request.track);
+            if found.send((request.number, lines)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn search(library: &Arc<Library>, request: &LyricsRequest) -> Vec<LyricLine> {
+    let blocking = |online: bool| {
+        let library = Arc::clone(library);
+        let LyricsRequest { track, source, .. } = request.clone();
+        tokio::task::spawn_blocking(move || {
+            if online {
+                library.fetch(&track).map(Some)
+            } else {
+                Ok(library.find(&track, &source))
+            }
+        })
+    };
+    if let Ok(Ok(Some(lines))) = blocking(false).await {
+        return lines;
+    }
+    if !lyrics::may_fetch() {
+        return Vec::new();
+    }
+    for delay in LYRICS_ATTEMPT_DELAYS {
+        tokio::time::sleep(delay).await;
+        match blocking(true).await {
+            Ok(Ok(lines)) => return lines.unwrap_or_default(),
+            Ok(Err(error)) => info!(%error, "cannot look up the lyrics"),
+            Err(error) => {
+                warn!(%error, "the lyrics search failed");
+                break;
+            }
+        }
+    }
+    Vec::new()
 }
 
 // Send a cover. With `outdated`, see it arrive, unless that future ends first: then the rest is not

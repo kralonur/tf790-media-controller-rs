@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result};
 use media_client::{ConnectionConfig, MediaClient, MediaSession, SessionEvent};
 use media_protocol::{
-    ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot,
+    ArtworkHeader, AuthRequest, ClientCommand, LyricLine, Repeat, ServerMessage, StateSnapshot,
     framing::{ALPN_PROTOCOL, JsonReader, write_json},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -1054,6 +1054,140 @@ async fn missing_selected_player_falls_back_in_the_same_poll() -> Result<()> {
     Ok(())
 }
 
+async fn receive_lyrics(client: &mut MediaClient) -> Result<Vec<LyricLine>> {
+    timeout(DEADLINE, async {
+        loop {
+            match client
+                .receive_message()
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            {
+                Some(ServerMessage::Lyrics { lines }) => return Ok(lines),
+                Some(ServerMessage::State(_)) => {}
+                other => anyhow::bail!("expected lyrics, received {other:?}"),
+            }
+        }
+    })
+    .await
+    .context("no lyrics arrived")?
+}
+
+// The lyrics beside the music, the player's options and the time all reach a panel that asks for
+// them. A panel from before the lyrics must not receive a message that it cannot read.
+#[tokio::test]
+async fn lyrics_options_and_time_reach_the_panel() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-lyrics-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    fs::write(
+        directory.join("My song.lrc"),
+        "[00:01.00]One\n[00:02.00]Two",
+    )?;
+    let url = Arc::new(Mutex::new(String::new()));
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                url: Arc::clone(&url),
+                repeat: "None".into(),
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut client = MediaClient::connect(client_config(&directory, address)?)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let state = receive_state(&mut client).await?;
+    let clock = state.clock.context("the host did not send its time")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    assert!((now - clock.unix_ms).abs() < 5_000);
+    let player = state.player.context("no player was selected")?;
+    assert_eq!(
+        (player.shuffle, player.repeat),
+        (Some(false), Some(Repeat::Off))
+    );
+    // Some players name the file only after the track.
+    *url.lock().expect("no test thread panicked") =
+        format!("file://{}/My%20song.flac", directory.display());
+    let lines = receive_lyrics(&mut client).await?;
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        ["One", "Two"]
+    );
+    // If that was still the previous song's file, its lyrics must not stay.
+    *url.lock().expect("no test thread panicked") =
+        format!("file://{}/Other.flac", directory.display());
+    assert!(receive_lyrics(&mut client).await?.is_empty());
+
+    let player_id = || PLAYER_ID.to_owned();
+    for (command, expected) in [
+        (
+            ClientCommand::Shuffle {
+                player_id: player_id(),
+                enabled: true,
+            },
+            (Some(true), Some(Repeat::Off)),
+        ),
+        (
+            ClientCommand::Repeat {
+                player_id: player_id(),
+                mode: Repeat::Track,
+            },
+            (Some(true), Some(Repeat::Track)),
+        ),
+    ] {
+        client
+            .send_command(&command)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let player = receive_state(&mut client)
+            .await?
+            .player
+            .context("the player disappeared")?;
+        assert_eq!((player.shuffle, player.repeat), expected);
+    }
+
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(raw_client_config(&directory)?);
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, messages) = connection.open_bi().await?;
+    let old_auth = serde_json::json!({
+        "type": "auth",
+        "token": fs::read_to_string(directory.join("token"))?,
+        "artwork_width": 372,
+        "artwork_height": 372,
+    });
+    write_json(&mut control, &old_auth).await?;
+    let mut messages = JsonReader::new(messages);
+    let first: serde_json::Value = timeout(DEADLINE, messages.receive())
+        .await??
+        .context("the host closed an old panel's connection")?;
+    assert_eq!(first["type"], "state");
+    let second = timeout(
+        Duration::from_millis(1500),
+        messages.receive::<serde_json::Value>(),
+    )
+    .await;
+    assert!(second.is_err(), "an old panel received {second:?}");
+    Ok(())
+}
+
 // A player that takes no commands must not get buttons that do nothing.
 #[tokio::test]
 async fn read_only_player_offers_no_options() -> Result<()> {
@@ -1089,6 +1223,129 @@ async fn read_only_player_offers_no_options() -> Result<()> {
         .player
         .context("no player was selected")?;
     assert_eq!((player.shuffle, player.repeat), (None, None));
+    Ok(())
+}
+
+// Web pages choose what a browser reports as the music. A message that is too large ends the
+// connection, at every attempt, for as long as that player is there.
+#[tokio::test]
+async fn endless_metadata_does_not_cut_the_panel_off() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-endless-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                artist: String::leak("é\u{1}".repeat(50_000)),
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut client = MediaClient::connect(client_config(&directory, address)?)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let player = receive_state(&mut client)
+        .await?
+        .player
+        .context("no player was selected")?;
+    assert_eq!(player.title, "Test track");
+    assert!(player.artist.starts_with("é\u{1}é"));
+    Ok(())
+}
+
+// Online lyrics: the exact request is refused, the search finds two recordings, and only the one of
+// the right length may be used. A second panel must not repeat the requests.
+#[tokio::test]
+async fn online_lyrics_are_matched_and_remembered() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-online-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                artist: "Simon & Garfunkel",
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let library = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let library_url = format!("http://{}/", library.local_addr()?);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        use std::io::Write;
+        for mut stream in library.incoming().flatten() {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&stream);
+            let _ = reader.read_line(&mut line);
+            // Read the headers, so that closing the connection does not reset it.
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|length| length > 2) {
+                header.clear();
+            }
+            let (status, body) = if line.starts_with("GET /api/search?") {
+                (
+                    "200 OK",
+                    r#"[{"duration":300.0,"syncedLyrics":"[00:01.00]Live version"},
+                        {"duration":211.0,"syncedLyrics":null},
+                        {"duration":209.5,"syncedLyrics":"[00:01.00]Studio version"}]"#,
+                )
+            } else {
+                ("400 Bad Request", "{}")
+            };
+            seen.lock().expect("no test thread panicked").push(line);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes.children.push(start_host_with(
+        &directory,
+        &bus,
+        address,
+        &[
+            ("TF790_FETCH_LYRICS", "1"),
+            ("TF790_LYRICS_URL", &library_url),
+        ],
+    )?);
+    let config = client_config(&directory, address)?;
+    for _ in 0..2 {
+        let mut client = MediaClient::connect(config.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let lines = receive_lyrics(&mut client).await?;
+        assert_eq!(lines[0].text, "Studio version");
+    }
+    let requests = requests.lock().expect("no test thread panicked");
+    let [exact, search] = requests.as_slice() else {
+        anyhow::bail!("expected two requests, got {requests:?}");
+    };
+    assert!(exact.contains("duration=210"), "{exact}");
+    // An unescaped ampersand would cut the name off.
+    assert!(search.contains("Simon%20%26%20Garfunkel"), "{search}");
     Ok(())
 }
 
@@ -1179,6 +1436,88 @@ async fn volume_is_read_after_changes_only() -> Result<()> {
     tokio::time::sleep(Duration::from_secs(1)).await;
     fs::write(&level, "0.10")?;
     assert_eq!(receive_state(&mut client).await?.volume, 10);
+    Ok(())
+}
+
+// A library that takes its time must delay neither the lyrics that are at hand nor a restart.
+#[tokio::test]
+async fn slow_library_holds_nothing_up() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-slow-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let url = Arc::new(Mutex::new(String::new()));
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                artist: "Artist",
+                url: Arc::clone(&url),
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    // Accepts connections, but never answers.
+    let library = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let library_url = format!("http://{}", library.local_addr()?);
+    library.set_nonblocking(true)?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes.children.push(start_host_with(
+        &directory,
+        &bus,
+        address,
+        &[
+            ("TF790_FETCH_LYRICS", "1"),
+            ("TF790_LYRICS_URL", &library_url),
+        ],
+    )?);
+    let mut client = MediaClient::connect(client_config(&directory, address)?)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    receive_state(&mut client).await?;
+    let asked = timeout(DEADLINE, async {
+        loop {
+            if let Ok((stream, _)) = library.accept() {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the library was never asked")?;
+
+    fs::write(directory.join("song.lrc"), "[00:01.00]At hand")?;
+    *url.lock().expect("no test thread panicked") =
+        format!("file://{}/song.flac", directory.display());
+    let started = Instant::now();
+    assert_eq!(receive_lyrics(&mut client).await?[0].text, "At hand");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    let host = processes
+        .children
+        .last_mut()
+        .context("host process missing")?;
+    assert!(
+        Command::new("kill")
+            .arg(host.id().to_string())
+            .status()?
+            .success()
+    );
+    let started = Instant::now();
+    while host.try_wait()?.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the host waits for the library"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(asked);
     Ok(())
 }
 

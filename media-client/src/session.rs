@@ -1,6 +1,6 @@
 use std::{io, time::Duration};
 
-use media_protocol::{ClientCommand, ServerMessage, StateSnapshot};
+use media_protocol::{ClientCommand, LyricLine, ServerMessage, StateSnapshot};
 use tokio::{
     sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
@@ -20,8 +20,10 @@ const COMMAND_QUEUE_CAPACITY: usize = 32;
 pub enum SessionEvent {
     Connecting,
     Connected,
-    State(StateSnapshot),
+    State(Box<StateSnapshot>),
     Artwork(ArtworkFrame),
+    /// Timed lyrics for the track in the last state.
+    Lyrics(Vec<LyricLine>),
     Error(String),
     Disconnected(Option<String>),
 }
@@ -202,7 +204,10 @@ async fn run(
                             while commands.try_recv().is_ok() {}
                             if events.send(SessionEvent::Connected).await.is_err() { return; }
                         }
-                        if events.send(SessionEvent::State(*snapshot)).await.is_err() { return; }
+                        if events.send(SessionEvent::State(snapshot)).await.is_err() { return; }
+                    },
+                    Ok(Some(ServerMessage::Lyrics { lines })) => {
+                        if events.send(SessionEvent::Lyrics(lines)).await.is_err() { return; }
                     },
                     Ok(Some(ServerMessage::Error { message })) if connected => {
                         if events.send(SessionEvent::Error(message)).await.is_err() { return; }

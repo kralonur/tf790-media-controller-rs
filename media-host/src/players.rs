@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use crate::lyrics;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use media_protocol::{ClientCommand, PlayerSnapshot, Repeat, StateSnapshot};
@@ -112,6 +113,7 @@ impl Drop for Players {
 pub struct Poll {
     pub state: StateSnapshot,
     pub art_source: Option<String>,
+    pub lyrics_source: lyrics::Source,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -278,6 +280,10 @@ impl Players {
                 .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
                 .unwrap_or_default();
             let art_source = string(&metadata, "mpris:artUrl");
+            let lyrics_source = lyrics::Source::new(
+                string(&metadata, "xesam:asText"),
+                string(&metadata, "xesam:url"),
+            );
             // Both settings are optional in MPRIS, and useless in a player that takes no commands.
             let controllable = properties
                 .get("CanControl")
@@ -285,10 +291,10 @@ impl Players {
                 .unwrap_or(true);
             let snapshot = PlayerSnapshot {
                 id: name.clone(),
-                status: string(&properties, "PlaybackStatus").unwrap_or_default(),
-                title: string(&metadata, "xesam:title").unwrap_or_default(),
-                artist: artists.join(", "),
-                album: string(&metadata, "xesam:album").filter(|album| !album.is_empty()),
+                status: label(&properties, "PlaybackStatus"),
+                title: label(&metadata, "xesam:title"),
+                artist: lyrics::cut(artists.join(", ")),
+                album: Some(label(&metadata, "xesam:album")).filter(|album| !album.is_empty()),
                 art_url: art_source.as_ref().map(|source| {
                     let mut hash = DefaultHasher::new();
                     source.hash(&mut hash);
@@ -317,15 +323,15 @@ impl Players {
             };
             let playing = snapshot.status == "Playing";
             if chosen.is_none() || playing {
-                chosen = Some((snapshot, art_source));
+                chosen = Some((snapshot, art_source, lyrics_source));
             }
             if playing || matches!(self.policy, Policy::Chosen(_)) {
                 break;
             }
         }
-        let (player, art_source) = match chosen {
-            Some((player, art)) => (Some(player), art),
-            None => (None, None),
+        let (player, art_source, lyrics_source) = match chosen {
+            Some((player, art, lyrics)) => (Some(player), art, lyrics),
+            None => (None, None, lyrics::Source::default()),
         };
         self.current = player.as_ref().map(|player| player.id.clone());
         self.refresh_volume().await;
@@ -346,6 +352,7 @@ impl Players {
                 clock: None,
             },
             art_source,
+            lyrics_source,
         })
     }
 
@@ -574,6 +581,11 @@ fn string(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     map.get(key)
         .and_then(|value| <&str>::try_from(value).ok())
         .map(str::to_owned)
+}
+
+// A text that the panel shows.
+fn label(map: &HashMap<String, OwnedVariant>, key: &str) -> String {
+    lyrics::cut(string(map, key).unwrap_or_default())
 }
 
 // MPRIS specifies signed microseconds, but some players report unsigned ones.

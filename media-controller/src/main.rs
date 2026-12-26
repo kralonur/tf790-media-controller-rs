@@ -586,7 +586,7 @@ async fn render_connection(
                 Some(SessionEvent::Connected) => link_worked = true,
                 Some(SessionEvent::State(snapshot)) => {
                     if let Some(app) = current_app.as_mut() {
-                        let mut damage = app.apply_state(snapshot);
+                        let mut damage = app.apply_state(*snapshot);
                         let key = app.expected_artwork_key();
                         // Only drop the cover when the track genuinely has none. Servers may
                         // re-key the same artwork (a volatile source URL), and clearing on every
@@ -617,6 +617,7 @@ async fn render_connection(
                         }
                     }
                 }
+                Some(SessionEvent::Lyrics(_)) => {}
                 Some(SessionEvent::Artwork(frame)) => {
                     if let Some(app) = current_app.as_mut() {
                         if app.expected_artwork_key().as_deref() == Some(frame.key.as_str()) {

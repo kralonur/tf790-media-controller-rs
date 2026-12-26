@@ -9,6 +9,10 @@ pub struct AuthRequest {
     pub token: String,
     pub artwork_width: u32,
     pub artwork_height: u32,
+    /// Whether this client understands `ServerMessage::Lyrics`. Older ones do not, and an unknown
+    /// message would end their connection.
+    #[serde(default)]
+    pub lyrics: bool,
     /// Whether this client shows JPEG covers, and still takes the next cover after the host has
     /// given one up half way. Older ones get no more covers after that.
     #[serde(default)]
@@ -31,6 +35,7 @@ impl AuthRequest {
             token: token.into(),
             artwork_width,
             artwork_height,
+            lyrics: true,
             jpeg: true,
             ota: false,
         }
