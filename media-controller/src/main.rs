@@ -567,6 +567,8 @@ async fn render_connection(
                 }
             } => match event {
                 Some(SessionEvent::Connecting) => {
+                    // Connected is too late: the new cover can arrive before that event.
+                    pending_artwork = None;
                     if let Some(app) = current_app.as_mut() {
                         let damage = app.set_connected(false);
                         target.render(app, cursor, damage)?;
@@ -624,6 +626,7 @@ async fn render_connection(
                     }
                 }
                 Some(SessionEvent::Disconnected(reason)) => {
+                    pending_artwork = None;
                     if !watch_updates {
                         return Err(IoError::other(reason.unwrap_or_else(|| "host disconnected before sending a state".to_owned())).into());
                     }

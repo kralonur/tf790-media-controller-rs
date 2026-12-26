@@ -173,6 +173,62 @@ fn sliders_repaint_when_the_finger_drifts_off() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+fn panel_pixels(app: &App) -> Vec<u32> {
+    let mut frame = FrameBuffer::new(app.geometry());
+    draw(
+        app,
+        user_interface::Cache::new(),
+        &mut Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0)),
+        &mut frame,
+        &mut |_, _, _, _, _| {},
+        mouse::Cursor::Unavailable,
+        DamageSet::full(),
+    );
+    frame.pixels().to_vec()
+}
+
+#[test]
+fn reconnect_can_refresh_or_clear_the_same_cover() -> Result<(), Box<dyn std::error::Error>> {
+    media_controller::app::load_fonts()?;
+    let geometry = PanelGeometry::new(1000, 375);
+    let mut app = App::new(geometry, TransportMode::Wifi, [true, true], 70, true);
+    app.apply_state(snapshot());
+    let plain = panel_pixels(&app);
+    let key = "test.player:cover";
+    let cover = |colour| -> image::ImageResult<Vec<u8>> {
+        let mut bytes = io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(32, 32, image::Rgb(colour))
+            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        Ok(bytes.into_inner())
+    };
+    let red = cover([220, 30, 40])?;
+    let blue = cover([40, 30, 220])?;
+    app.apply_artwork(key, Some(&red));
+    let original = panel_pixels(&app);
+    assert!(original != plain);
+    assert!(app.apply_artwork(key, Some(&red)).is_empty());
+    app.set_connected(false);
+    app.apply_state(snapshot());
+    assert!(panel_pixels(&app) == original, "placeholder flashed");
+    app.apply_artwork(key, Some(&[]));
+    assert!(panel_pixels(&app) == plain, "empty frame ignored");
+
+    app.apply_artwork(key, Some(&red));
+    app.set_connected(false);
+    assert!(
+        app.expected_artwork_key().is_none(),
+        "still matching stale state"
+    );
+    app.apply_state(snapshot());
+    app.apply_artwork(key, Some(&blue));
+    let refreshed = panel_pixels(&app);
+    assert!(
+        refreshed != original && refreshed != plain,
+        "cover not replaced"
+    );
+    Ok(())
+}
+
 // TinySkia RGBA and framebuffer BGRA must not swap artwork's red and blue channels.
 #[test]
 fn panel_artwork_preserves_rgb_channels() -> Result<(), Box<dyn std::error::Error>> {
@@ -185,22 +241,36 @@ fn panel_artwork_preserves_rgb_channels() -> Result<(), Box<dyn std::error::Erro
         true,
     );
     app.apply_state(snapshot());
-    let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([220, 30, 40, 255]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut bytes, image::ImageFormat::Png)?;
-    app.apply_artwork("test.player:cover", Some(bytes.get_ref()));
     let mut renderer = Renderer::new(Font::with_name("Fira Sans"), Pixels(28.0));
-    let mut frame = FrameBuffer::new(app.geometry());
-    let _ = draw(
-        &app,
-        user_interface::Cache::new(),
-        &mut renderer,
-        &mut frame,
-        &mut |_, _, _, _, _| {},
-        mouse::Cursor::Unavailable,
-        DamageSet::full(),
-    );
-    assert_eq!(frame.pixels()[250 * 1600 + 200], 0xffdc_1e28);
+    // The host sends photos as JPEG, and everything else as PNG.
+    for (format, colour) in [
+        (image::ImageFormat::Png, [220, 30, 40]),
+        (image::ImageFormat::Jpeg, [40, 30, 220]),
+    ] {
+        let image = image::RgbImage::from_pixel(32, 32, image::Rgb(colour));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format)?;
+        // Artwork that is already on the panel is not decoded again.
+        app.clear_artwork();
+        app.apply_artwork("test.player:cover", Some(bytes.get_ref()));
+        let mut frame = FrameBuffer::new(app.geometry());
+        let _ = draw(
+            &app,
+            user_interface::Cache::new(),
+            &mut renderer,
+            &mut frame,
+            &mut |_, _, _, _, _| {},
+            mouse::Cursor::Unavailable,
+            DamageSet::full(),
+        );
+        let [_, red, green, blue] = frame.pixels()[250 * 1600 + 200].to_be_bytes();
+        for (shown, sent) in [red, green, blue].into_iter().zip(colour) {
+            assert!(
+                shown.abs_diff(sent) <= 3,
+                "{format:?}: {red}, {green}, {blue} instead of {colour:?}"
+            );
+        }
+    }
     Ok(())
 }
 

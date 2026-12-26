@@ -12,7 +12,7 @@ bytemuck = { workspace = true }
 iced_renderer = { workspace = true, features = ["tiny-skia", "fira-sans", "x11", "image"] }
 iced_runtime = { workspace = true }
 iced_widget = { workspace = true, features = ["image"] }
-image = { workspace = true, features = ["png"] }
+image = { workspace = true, features = ["jpeg", "png"] }
 media-client = { path = "../media-client" }
 media-protocol = { path = "../media-protocol" }
 png = { workspace = true }

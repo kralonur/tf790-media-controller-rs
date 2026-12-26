@@ -197,8 +197,18 @@ impl Drop for MediaClient {
 }
 
 impl ArtworkReceiver {
+    /// Wait for the next intact cover. One that arrives damaged or incomplete is skipped, because
+    /// the covers after it are unaffected; an error means that the connection has ended.
     pub async fn receive_next(&mut self) -> ClientResult<ArtworkFrame> {
-        let stream = self.connection.accept_uni().await?;
+        loop {
+            let stream = self.connection.accept_uni().await?;
+            if let Ok(frame) = Self::read(stream).await {
+                return Ok(frame);
+            }
+        }
+    }
+
+    async fn read(stream: RecvStream) -> ClientResult<ArtworkFrame> {
         let mut reader = BufReader::new(stream);
         // The server frames the header as a big-endian u32 length followed by the JSON header.
         let header_length = reader.read_u32().await?;

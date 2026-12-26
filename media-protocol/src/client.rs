@@ -7,6 +7,10 @@ pub struct AuthRequest {
     pub token: String,
     pub artwork_width: u32,
     pub artwork_height: u32,
+    /// Whether this client shows JPEG covers, and still takes the next cover after the host has
+    /// given one up half way. Older ones get no more covers after that.
+    #[serde(default)]
+    pub jpeg: bool,
     /// Only an installed panel with local confirmation can accept an update stream.
     #[serde(default)]
     pub ota: bool,
@@ -25,6 +29,7 @@ impl AuthRequest {
             token: token.into(),
             artwork_width,
             artwork_height,
+            jpeg: true,
             ota: false,
         }
     }

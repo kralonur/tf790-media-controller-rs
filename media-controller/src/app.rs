@@ -440,6 +440,7 @@ pub struct App {
     backdrop: BackdropColors,
     background: Vec<u32>,
     artwork: Option<(String, iced_runtime::core::image::Handle)>,
+    artwork_from_session: bool,
     settings_open: bool,
     transport: TransportMode,
     available_transports: [bool; 2],
@@ -471,6 +472,7 @@ impl App {
             backdrop: BackdropColors::default(),
             background: background_pixels(geometry, BackdropColors::default()),
             artwork: None,
+            artwork_from_session: false,
             settings_open: false,
             transport,
             available_transports,
@@ -565,6 +567,8 @@ impl App {
             player.position_us = Some(position);
         }
         self.connected = false;
+        // Keep displaying the cover, but its URL says nothing about the next host's bytes.
+        self.artwork_from_session = false;
         self.seek_draft = None;
         self.seek_pending = None;
         self.volume_draft = None;
@@ -590,6 +594,10 @@ impl App {
     }
 
     pub fn expected_artwork_key(&self) -> Option<String> {
+        // An early QUIC frame must wait for this session's first state.
+        if !self.connected {
+            return None;
+        }
         self.state
             .as_ref()
             .and_then(|state| state.player.as_ref())
@@ -618,7 +626,7 @@ impl App {
             return damage;
         }
         // Re-applying the artwork already on screen would re-decode the image for no change.
-        if self.artwork_key() == Some(key) {
+        if self.artwork_from_session && self.artwork_key() == Some(key) {
             return damage;
         }
         match bytes.and_then(|bytes| {
@@ -630,6 +638,7 @@ impl App {
         }) {
             Some((handle, accent, backdrop)) => {
                 self.artwork = Some((key.to_owned(), handle));
+                self.artwork_from_session = true;
                 let accent_changed = self.accent != accent;
                 self.accent = accent;
                 if self.set_backdrop(backdrop) {
@@ -1298,11 +1307,12 @@ fn rounded_artwork(
     width: u32,
     height: u32,
 ) -> Option<(iced_runtime::core::image::Handle, Accent, BackdropColors)> {
-    // Network covers are PNG, capped by the host at 2048 pixels per side. Bound decoded
+    // Covers are PNG or JPEG, capped by the host at 2048 pixels per side. Bound decoded
     // allocations too: the panel has only 256 MB and compressed-size limits are insufficient.
     const MAX_DECODE_BYTES: u64 = 32 * 1024 * 1024;
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
     limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);

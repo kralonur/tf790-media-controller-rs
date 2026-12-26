@@ -48,6 +48,13 @@ const POSITION_SLACK_US: u64 = 1_000_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 // Telling the panels that the host ends takes one round trip.
 const FAREWELL_TIMEOUT: Duration = Duration::from_millis(500);
+// Try each cover at once, then a few more times in case its download or file was not ready yet.
+const ARTWORK_ATTEMPT_DELAYS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+];
 
 fn server_config(credentials: &Credentials) -> Result<(quinn::ServerConfig, [u8; 32])> {
     let certificates = CertificateDer::pem_file_iter(&credentials.cert)
@@ -207,12 +214,15 @@ struct Client {
     send: SendStream,
     receive: JsonReader<RecvStream>,
     artwork_size: (u32, u32),
+    jpeg: bool,
     sync: Sync,
 }
 
 impl Client {
     async fn connect(connection: Connection, token: &str) -> Result<Self> {
         let (mut send, receive) = connection.accept_bi().await?;
+        // On a slow link, the name of a new song must not wait for the cover of the one before.
+        send.set_priority(1)?;
         let mut receive = JsonReader::new(receive);
         let auth: AuthRequest = receive
             .receive()
@@ -247,6 +257,7 @@ impl Client {
             send,
             receive,
             artwork_size,
+            jpeg: auth.jpeg,
             sync: Sync::default(),
         })
     }
@@ -262,6 +273,7 @@ impl Client {
             self.connection.clone(),
             receiver,
             self.artwork_size,
+            self.jpeg,
         ));
         loop {
             tokio::select! {
@@ -432,53 +444,111 @@ struct ArtworkRequest {
 async fn run_artwork(
     connection: Connection,
     mut requests: watch::Receiver<Option<ArtworkRequest>>,
-    (width, height): (u32, u32),
+    size: (u32, u32),
+    jpeg: bool,
 ) {
     while requests.changed().await.is_ok() {
-        let Some(request) = requests.borrow_and_update().clone() else {
+        let Some(ArtworkRequest { key, source }) = requests.borrow_and_update().clone() else {
             continue;
         };
-        let source = request.source;
-        // One fetch per client at a time; newer track requests replace queued obsolete work.
-        let image = match source {
-            Some(url) => tokio::task::spawn_blocking(move || artwork::fetch(&url, width, height))
-                .await
-                .map_err(anyhow::Error::from)
-                .flatten()
-                .inspect_err(|error| info!(%error, "no cover art for this track"))
-                .ok(),
-            None => None,
-        };
-        if requests.has_changed().unwrap_or(true) {
-            continue;
-        }
-        match timeout(
-            WRITE_TIMEOUT,
-            send_artwork(&connection, &request.key, image),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            _ => {
-                warn!("artwork stream failed or timed out");
-                return;
+        let mut answered = false;
+        for delay in ARTWORK_ATTEMPT_DELAYS {
+            if let Ok(changed) = timeout(delay, requests.changed()).await {
+                if changed.is_err() {
+                    return;
+                }
+                // A newer track needs its cover now; leave it for the outer loop to pick up.
+                requests.mark_changed();
+                break;
+            }
+            // One fetch per client at a time; newer track requests replace queued obsolete work.
+            let (image, mut retry) = match source.clone() {
+                Some(url) => {
+                    tokio::task::spawn_blocking(move || match artwork::fetch(&url, size, jpeg) {
+                        Ok(image) => (Some(image), false),
+                        Err(error) => {
+                            info!(%error, "no cover art for this track");
+                            (None, artwork::may_recover(&url, &error))
+                        }
+                    })
+                    .await
+                    .unwrap_or_default()
+                }
+                None => (None, false),
+            };
+            if requests.has_changed().unwrap_or(true) {
+                break;
+            }
+            // One answer has to arrive, because even an empty one takes the previous track's cover
+            // off the panel.
+            if !answered || image.is_some() {
+                // A newer track has more use for a slow link than the rest of this cover.
+                let outdated = jpeg.then(|| requests.changed());
+                match send_artwork(&connection, &key, image, outdated).await {
+                    Ok(true) => answered = true,
+                    Ok(false) => {
+                        requests.mark_changed();
+                        break;
+                    }
+                    Err(_) if connection.close_reason().is_some() => return,
+                    Err(error) => {
+                        warn!(%error, "cover art was not delivered");
+                        retry = true;
+                    }
+                }
+            }
+            if !retry {
+                break;
             }
         }
     }
 }
 
-async fn send_artwork(connection: &Connection, key: &str, image: Option<Vec<u8>>) -> Result<()> {
+// Send a cover. With `outdated`, see it arrive, unless that future ends first: then the rest is not
+// sent, and the answer is `false`.
+async fn send_artwork<T>(
+    connection: &Connection,
+    key: &str,
+    image: Option<Vec<u8>>,
+    outdated: Option<impl Future<Output = T>>,
+) -> Result<bool> {
     let image = image.unwrap_or_default();
     let header = serde_json::to_vec(&ArtworkHeader::Artwork {
         key: key.to_owned(),
         length: image.len() as u64,
     })?;
-    let mut stream = connection.open_uni().await?;
-    stream
-        .write_all(&(header.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(&header).await?;
-    stream.write_all(&image).await?;
-    stream.finish()?;
-    Ok(())
+    let mut stream = timeout(WRITE_TIMEOUT, connection.open_uni())
+        .await
+        .context("no stream became available for the cover")??;
+    let watched = outdated.is_some();
+    let sent = tokio::select! {
+        sent = async {
+            timeout(WRITE_TIMEOUT, async {
+                stream
+                    .write_all(&(header.len() as u32).to_be_bytes())
+                    .await?;
+                stream.write_all(&header).await?;
+                stream.write_all(&image).await
+            })
+            .await
+            .context("cover art write timed out")??;
+            stream.finish()?;
+            // Finishing only queues the cover. A stop before acknowledgement is a failed send.
+            if watched && let Some(code) = stream.stopped().await? {
+                bail!("panel stopped the cover stream with code {code}");
+            }
+            Ok(true)
+        } => sent,
+        Some(_) = async { Some(outdated?.await) } => Ok(false),
+    };
+    if !matches!(sent, Ok(true)) {
+        if watched {
+            // Dropping the stream would finish it, passing a partial cover off as a whole one.
+            let _ = stream.reset(quinn::VarInt::from_u32(0));
+        } else {
+            // A partial cover ends an older panel's artwork loop until it reconnects.
+            connection.close(quinn::VarInt::from_u32(0), b"cover transfer failed");
+        }
+    }
+    sent
 }

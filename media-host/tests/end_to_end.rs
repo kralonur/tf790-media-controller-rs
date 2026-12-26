@@ -17,9 +17,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use media_client::{ConnectionConfig, MediaClient, MediaSession, SessionEvent};
-use media_protocol::{ClientCommand, ServerMessage, StateSnapshot, framing::ALPN_PROTOCOL};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
-use tokio::time::timeout;
+use media_protocol::{
+    ArtworkHeader, AuthRequest, ClientCommand, ServerMessage, StateSnapshot,
+    framing::{ALPN_PROTOCOL, JsonReader, write_json},
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::{io::AsyncReadExt, time::timeout};
 use zbus::{ObjectPath, OwnedVariant};
 
 // Short deadlines catch wedged authentication/command handling without waiting for QUIC's idle timeout.
@@ -209,6 +212,14 @@ fn raw_client_config(directory: &Path) -> Result<quinn::ClientConfig> {
 }
 
 // Read one cover's header and return its declared length, with the stream left at the image.
+async fn accept_cover(connection: &quinn::Connection) -> Result<(u64, quinn::RecvStream)> {
+    let mut stream = connection.accept_uni().await?;
+    let mut header = vec![0; stream.read_u32().await? as usize];
+    AsyncReadExt::read_exact(&mut stream, &mut header).await?;
+    let ArtworkHeader::Artwork { length, .. } = serde_json::from_slice(&header)?;
+    Ok((length, stream))
+}
+
 fn start_host(directory: &Path, bus: &str, address: SocketAddr) -> Result<Child> {
     start_host_with(directory, bus, address, &[])
 }
@@ -591,6 +602,314 @@ async fn loosely_typed_player_stays_selected_when_paused() -> Result<()> {
     Ok(())
 }
 
+async fn host_with_large_cover(
+    name: &str,
+    art_url: Arc<Mutex<String>>,
+) -> Result<(Processes, zbus::Connection, SocketAddr)> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-{name}-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    // Noise does not compress, so the cover needs many packets even as JPEG.
+    let mut seed = 1_u32;
+    let noise = image::RgbImage::from_fn(372, 372, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+    });
+    let first = directory.join("first.png");
+    noise.save(&first)?;
+    *art_url.lock().expect("no test thread panicked") = format!("file://{}", first.display());
+    let mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                art_url,
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    Ok((processes, mock, address))
+}
+
+#[tokio::test]
+async fn legacy_panel_reconnects_after_a_stalled_cover() -> Result<()> {
+    let (processes, _mock, address) = host_with_large_cover("legacy-cover", Arc::default()).await?;
+    let mut config = raw_client_config(&processes.directory)?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(config);
+    let token = fs::read_to_string(processes.directory.join("token"))?;
+    let mut auth = AuthRequest::new(token, 372, 372);
+    auth.jpeg = false;
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, _states) = connection.open_bi().await?;
+    write_json(&mut control, &auth).await?;
+    let (length, _stalled) = timeout(DEADLINE, accept_cover(&connection)).await??;
+    assert!(length > 4096);
+    // An old panel stops reading covers forever on a reset. It needs a fresh session.
+    let reason = timeout(DEADLINE, connection.closed())
+        .await
+        .context("the host left a legacy panel connected without artwork")?;
+    assert!(matches!(
+        reason,
+        quinn::ConnectionError::ApplicationClosed(_)
+    ));
+
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, _states) = connection.open_bi().await?;
+    write_json(&mut control, &auth).await?;
+    let (retried, mut stream) = timeout(DEADLINE, accept_cover(&connection)).await??;
+    assert_eq!(retried, length);
+    let image = timeout(DEADLINE, stream.read_to_end(usize::MAX)).await??;
+    assert_eq!(image.len() as u64, length);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_cover_is_retried_after_finish() -> Result<()> {
+    let (processes, _mock, address) = host_with_large_cover("stop-cover", Arc::default()).await?;
+    let directory = &processes.directory;
+    // Allow the host to queue the whole JPEG and finish before it sees STOP_SENDING.
+    let config = raw_client_config(directory)?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(config);
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, _states) = connection.open_bi().await?;
+    let token = fs::read_to_string(directory.join("token"))?;
+    write_json(&mut control, &AuthRequest::new(token, 372, 372)).await?;
+
+    let (length, mut cut_off) = timeout(DEADLINE, accept_cover(&connection))
+        .await
+        .context("first cover")??;
+    assert!(length > 16_384);
+    cut_off.stop(quinn::VarInt::from_u32(0))?;
+    let (retried, mut stream) = timeout(DEADLINE, accept_cover(&connection))
+        .await
+        .context("the stopped cover was counted as delivered")??;
+    assert_eq!(retried, length);
+    let image = timeout(DEADLINE, stream.read_to_end(usize::MAX)).await??;
+    assert_eq!(image.len() as u64, length);
+    Ok(())
+}
+
+// Neither a transfer that is cut off nor a file that is not there yet when the track starts
+// should cost the panel every later cover.
+#[tokio::test]
+async fn covers_recover_from_failures() -> Result<()> {
+    let art_url = Arc::default();
+    let (processes, _mock, address) = host_with_large_cover("cover", Arc::clone(&art_url)).await?;
+    let directory = &processes.directory;
+    let mut config = raw_client_config(directory)?;
+    let mut transport = quinn::TransportConfig::default();
+    // Keep the host waiting in the middle of the cover, so that stopping it is seen as a failure.
+    transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(config);
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, _states) = connection.open_bi().await?;
+    let token = fs::read_to_string(directory.join("token"))?;
+    write_json(&mut control, &AuthRequest::new(token, 372, 372)).await?;
+
+    let (length, mut cut_off) = timeout(DEADLINE, accept_cover(&connection))
+        .await
+        .context("first cover")??;
+    assert!(length > 4096);
+    cut_off.stop(quinn::VarInt::from_u32(0))?;
+
+    // The next track names a file that its player has not written yet.
+    let late = directory.join("late.png");
+    *art_url.lock().expect("no test thread panicked") = format!("file://{}", late.display());
+    let (length, _) = timeout(DEADLINE, async {
+        loop {
+            // The host may first offer the cover that was cut off once more.
+            let cover = accept_cover(&connection).await?;
+            if cover.0 == 0 {
+                return anyhow::Ok(cover);
+            }
+        }
+    })
+    .await
+    .context("no cover was sent after a failed one")??;
+    assert_eq!(length, 0);
+    fs::copy(directory.join("first.png"), &late)?;
+    let (length, _) = timeout(DEADLINE, accept_cover(&connection))
+        .await
+        .context("the late cover was never sent")??;
+    assert!(length > 0);
+    Ok(())
+}
+
+// On weak Wi-Fi a cover takes seconds. Once the next song plays, nobody needs the rest of it. But a
+// panel from before `AuthRequest::jpeg` shows no more covers after one that was given up, and knows
+// only PNG.
+#[tokio::test]
+async fn next_song_gets_the_link_from_the_old_cover() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-newer-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let mut seed = 1_u32;
+    let mut urls = Vec::new();
+    for name in ["first.png", "second.png"] {
+        let path = directory.join(name);
+        image::RgbImage::from_fn(372, 372, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+        })
+        .save(&path)?;
+        urls.push(format!("file://{}", path.display()));
+    }
+    let art_url = Arc::new(Mutex::new(String::new()));
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                art_url: Arc::clone(&art_url),
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut config = raw_client_config(&directory)?;
+    let mut transport = quinn::TransportConfig::default();
+    // The first cover gets stuck here until it is read.
+    transport.stream_receive_window(quinn::VarInt::from_u32(16_384));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(config);
+    // The second round begins with the cover that the first one ended with.
+    for (jpeg, old, new) in [(true, 0, 1), (false, 1, 0)] {
+        art_url
+            .lock()
+            .expect("no test thread panicked")
+            .clone_from(&urls[old]);
+        let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+        let (mut control, _states) = connection.open_bi().await?;
+        let mut auth = AuthRequest::new(fs::read_to_string(directory.join("token"))?, 372, 372);
+        auth.jpeg = jpeg;
+        write_json(&mut control, &auth).await?;
+        let (length, mut first) = timeout(DEADLINE, accept_cover(&connection))
+            .await
+            .context("first cover")??;
+        assert!(length > 16_384);
+        art_url
+            .lock()
+            .expect("no test thread panicked")
+            .clone_from(&urls[new]);
+        let changed = Instant::now();
+        if !jpeg {
+            // Long enough for the host to see the change, and to give up the first cover wrongly.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let image = timeout(DEADLINE, first.read_to_end(usize::MAX)).await??;
+            assert_eq!(image.len() as u64, length, "an older panel lost its cover");
+        }
+        let (length, mut second) = timeout(DEADLINE, accept_cover(&connection))
+            .await
+            .with_context(|| format!("second cover, jpeg: {jpeg}"))??;
+        // Waiting for the write to time out would take five seconds.
+        assert!(!jpeg || changed.elapsed() < Duration::from_secs(3));
+        let image = timeout(DEADLINE, second.read_to_end(usize::MAX)).await??;
+        assert_eq!(image.len() as u64, length);
+        let format = if jpeg {
+            let rest = timeout(DEADLINE, first.read_to_end(usize::MAX)).await?;
+            assert!(rest.is_err(), "the first cover was sent to its end");
+            image::ImageFormat::Jpeg
+        } else {
+            image::ImageFormat::Png
+        };
+        assert_eq!(image::guess_format(&image)?, format);
+        connection.close(quinn::VarInt::from_u32(0), b"done");
+    }
+    Ok(())
+}
+
+// The panel's half of the same promise: a cover that arrives damaged is skipped, not fatal.
+#[tokio::test]
+async fn panel_skips_a_damaged_cover() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-damaged-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let _processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let identity = rcgen::generate_simple_self_signed(vec!["tf790-media-host".to_owned()])?;
+    fs::write(directory.join("cert.pem"), identity.cert.pem())?;
+    fs::write(directory.join("token"), "token")?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![identity.cert.der().clone()],
+        PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+    )?;
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        "127.0.0.1:0".parse()?,
+    )?;
+    let mut session = MediaSession::spawn(client_config(&directory, endpoint.local_addr()?)?);
+    let connection = endpoint
+        .accept()
+        .await
+        .context("the panel never connected")?
+        .await?;
+    let (_control, receive) = connection.accept_bi().await?;
+    JsonReader::new(receive).receive::<AuthRequest>().await?;
+
+    let header = serde_json::to_vec(&ArtworkHeader::Artwork {
+        key: "cover".into(),
+        length: 5,
+    })?;
+    for image in ["cut", "whole"] {
+        let mut stream = connection.open_uni().await?;
+        stream
+            .write_all(&(header.len() as u32).to_be_bytes())
+            .await?;
+        stream.write_all(&header).await?;
+        stream.write_all(image.as_bytes()).await?;
+        stream.finish()?;
+        // Settle the damaged cover first; separate streams have no order of their own.
+        stream.stopped().await?;
+    }
+    let cover = timeout(DEADLINE, async {
+        while let Some(event) = session.receive().await {
+            if let SessionEvent::Artwork(cover) = event {
+                return Ok(cover);
+            }
+        }
+        anyhow::bail!("session stopped")
+    })
+    .await
+    .context("the cover after a damaged one never arrived")??;
+    assert_eq!(cover.bytes, b"whole");
+    Ok(())
+}
+
 // One player that stopped answering must not slow down the controls of the one on screen.
 #[tokio::test]
 async fn frozen_player_does_not_delay_controls() -> Result<()> {
@@ -819,6 +1138,55 @@ async fn volume_is_read_after_changes_only() -> Result<()> {
     Ok(())
 }
 
+// The answer that there is no cover takes the old one off the panel, so it must arrive even when the
+// link was stuck at first.
+#[tokio::test]
+async fn missing_cover_is_reported_after_a_stall() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tf790-e2e-stall-{}", std::process::id()));
+    fs::create_dir(&directory)?;
+    let mut processes = Processes {
+        children: Vec::new(),
+        directory: directory.clone(),
+    };
+    let (dbus, bus) = start_bus()?;
+    processes.children.push(dbus);
+    let _mock = zbus::connection::Builder::address(bus.as_str())
+        .name(PLAYER_ID)
+        .serve_at(
+            "/org/mpris/MediaPlayer2",
+            TestPlayer {
+                art_url: Arc::new(Mutex::new("unsupported:cover".into())),
+                ..TestPlayer::default()
+            },
+        )
+        .build()
+        .await?;
+    let address = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    processes
+        .children
+        .push(start_host(&directory, &bus, address)?);
+    let mut config = raw_client_config(&directory)?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(config);
+    let connection = endpoint.connect(address, "tf790-media-host")?.await?;
+    let (mut control, _states) = connection.open_bi().await?;
+    let token = fs::read_to_string(directory.join("token"))?;
+    write_json(&mut control, &AuthRequest::new(token, 372, 372)).await?;
+    // The host gives up on a stream after five seconds, counted from when it has asked the player.
+    // Its next attempt is under way by the end of this.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    connection.set_max_concurrent_uni_streams(quinn::VarInt::from_u32(8));
+    let (length, _) = timeout(DEADLINE, accept_cover(&connection))
+        .await
+        .context("the panel keeps the previous cover")??;
+    assert_eq!(length, 0);
+    Ok(())
+}
+
+// A stale address, another PC announcing the same service, and then a second move.
 // All mDNS and QUIC traffic in this test stays on loopback.
 #[tokio::test]
 async fn host_is_found_at_another_address() -> Result<()> {
